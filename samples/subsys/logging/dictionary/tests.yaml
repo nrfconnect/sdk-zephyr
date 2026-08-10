@@ -5,6 +5,7 @@ tests:
   sample.logging.basic.dictionary:
     build_only: true
     tags: logging
+    filter: CONFIG_UART_CONSOLE
     platform_exclude:
       - pocketbeagle_2/am6232/m4
       - pocketbeagle_2/am6254/m4
@@ -83,6 +84,8 @@ tests:
     integration_platforms:
       - qemu_x86
       - qemu_x86_64
+    # prj.conf configures the UART backend, which the frontend replaces.
+    extra_args: CONF_FILE=frontend.conf
     extra_configs:
       - CONFIG_LOG_BACKEND_UART=n
       - CONFIG_LOG_BACKEND_RTT=n

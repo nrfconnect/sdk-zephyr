@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+configdefault NET_IPV4_IGMP
+	default y
+
+source "Kconfig.zephyr"
