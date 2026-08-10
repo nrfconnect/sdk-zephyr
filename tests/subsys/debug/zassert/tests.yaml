@@ -56,5 +56,7 @@ tests:
       - CONFIG_ASSERT=y
       - CONFIG_PRINTK=n
       - CONFIG_BOOT_BANNER=n
+      # The NCS boot banner selects PRINTK as well.
+      - CONFIG_NCS_BOOT_BANNER=n
       - CONFIG_TEST_LOGGING_DEFAULTS=n
       - CONFIG_LOG=n
