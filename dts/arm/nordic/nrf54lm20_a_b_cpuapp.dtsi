@@ -17,7 +17,7 @@ nvic: &cpuapp_nvic {};
 
 / {
 	chosen {
-		zephyr,bt-hci = &bt_hci_controller;
+		zephyr,bt-hci = &bt_hci_sdc;
 	};
 
 	soc {
@@ -60,7 +60,7 @@ nvic: &cpuapp_nvic {};
 };
 #endif
 
-&bt_hci_controller {
+&bt_hci_sdc {
 	status = "okay";
 };
 
