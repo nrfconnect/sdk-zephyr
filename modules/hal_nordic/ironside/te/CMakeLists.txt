@@ -11,3 +11,20 @@ zephyr_library_sources(
   client_lock.c
   layout_check.c
 )
+
+if(CONFIG_PSA_CRYPTO_PROVIDER_IRONSIDE_TE)
+  zephyr_library_sources(
+    ${ZEPHYR_HAL_NORDIC_MODULE_DIR}/ironside/te/client/src/psa_crypto.c
+    psa_crypto_abi_check.c
+  )
+
+  if(NOT CONFIG_TF_PSA_CRYPTO)
+    include(${ZEPHYR_BASE}/modules/mbedtls/psa_crypto_interface.cmake)
+
+    target_include_directories(psa_crypto_interface INTERFACE
+      ${CONFIG_TF_PSA_CRYPTO_MODULE_DIR}/include
+      ${CONFIG_TF_PSA_CRYPTO_MODULE_DIR}/drivers/builtin/include
+      ${CONFIG_TF_PSA_CRYPTO_DISPATCH_DIR}/include
+    )
+  endif()
+endif()
