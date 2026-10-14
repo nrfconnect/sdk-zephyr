@@ -37,6 +37,28 @@ source "subsys/logging/Kconfig.template.log_config"
 
 endif # IRONSIDE_TE_FAULT_LOGGING || IRONSIDE_TE_BOOT_LAYOUT_CHECK
 
+config IRONSIDE_TE_KEYSET
+	string "IronSide TE keyset (keyring:<keyset> or dir:<path>)"
+	default "$(IRONSIDE_TE_KEYSET)" if "$(IRONSIDE_TE_KEYSET)" != ""
+	help
+	  When set, west build will also sign the application.
+	  If unset, west build will produce an unsigned application that
+	  west flash refuses to flash as IronSide TE would refuse to boot it.
+	  The device must also be provisioned with an IronSide TE bundle signed
+	  with the same keyset or it rejects the signed image.
+
+	  The keyset can be set via the IRONSIDE_TE_KEYSET environment variable
+	  or by assigning this Kconfig option directly.
+
+config IRONSIDE_TE_SIGN_VERSION
+	string "Application image version, MAJOR.MINOR.PATCH[.TWEAK]"
+	default "0.0.0.1" if "$(VERSION_MAJOR)" = ""
+	default "$(VERSION_MAJOR).$(VERSION_MINOR).$(PATCHLEVEL).$(VERSION_TWEAK)"
+	help
+	  Set either manually or, by default, through the application's VERSION file.
+	  The security counter is derived from it: once IronSide TE has booted
+	  an image, it rejects any image with a lower version.
+
 endif # IRONSIDE_TE_CLIENT
 
 choice PSA_CRYPTO_PROVIDER

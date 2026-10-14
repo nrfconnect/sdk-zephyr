@@ -49,15 +49,27 @@ UICR_IN_IMAGE = '''The image has data in the UICR region and the verify failed,
 which usually means the UICR was not erased first. Here it cannot be: the UICR
 configuration belongs to IronSide TE.'''
 
+UNSIGNED = '''The application was built unsigned, and IronSide TE only boots a
+signed one.
+
+The build signs the application when CONFIG_IRONSIDE_TE_KEYSET names the keyset
+the device was provisioned with. The option defaults to the IRONSIDE_TE_KEYSET
+environment variable.'''
+
 
 class IronSideTEBinaryRunner(NrfUtilBinaryRunner):
     '''Runner front-end for nrfutil on a target booted by IronSide TE.
 
-    Flashing is unchanged from the nrfutil runner. What differs is the reach of
-    the two options that erase beyond the image: a chip erase and a recover
-    would both take IronSide TE and the write-once UICR configuration with
-    them, leaving a device that only a reinstall brings back.
+    Flashing is unchanged from the nrfutil runner, short of refusing an
+    unsigned build. What differs is the reach of the two options that erase
+    beyond the image: a chip erase and a recover would both take IronSide TE
+    and the write-once UICR configuration with them, leaving a device that
+    only a reinstall brings back.
     '''
+
+    def __init__(self, *args, hex_file_given=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.hex_file_given = hex_file_given
 
     @classmethod
     def name(cls):
@@ -80,6 +92,7 @@ class IronSideTEBinaryRunner(NrfUtilBinaryRunner):
             recover=args.recover,
             ext_mem_config_file=args.ext_mem_config_file,
             dry_run=args.dry_run,
+            hex_file_given=args.hex_file is not None,
         )
 
     def do_run(self, command, **kwargs):
@@ -87,6 +100,10 @@ class IronSideTEBinaryRunner(NrfUtilBinaryRunner):
         # the base class has gone looking for a board.
         if self.recover:
             raise RuntimeError(RECOVER_REFUSED)
+
+        # A file named with --hex-file is not this build's output.
+        if not self.hex_file_given and not self.build_conf.get('CONFIG_IRONSIDE_TE_KEYSET'):
+            raise RuntimeError(UNSIGNED)
 
         super().do_run(command, **kwargs)
 
