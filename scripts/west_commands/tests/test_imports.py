@@ -52,6 +52,7 @@ def test_runner_imports():
         'native',
         'nrfjprog',
         'nrfutil',
+        'nrfutil_ironside_te',
         'nxp_s32dbg',
         'openfpgaloader',
         'openocd',
