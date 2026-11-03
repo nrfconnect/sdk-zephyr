@@ -81,14 +81,17 @@ endif # IRONSIDE_SE_DVFS
 
 config NRF_MPCCONF_SECTION
 	bool "Global Memory Privilege Controller (MPC) initialization section"
+	default y if SOC_SERIES_NRF92 && \
+		$(dt_nodelabel_enabled,cpuapp_cpucell_ram0x_region) && \
+		$(dt_nodelabel_exists,mpcconf_partition)
 	depends on LINKER_DEVNULL_SUPPORT
 	imply LINKER_DEVNULL_MEMORY
 	help
 	  Include static global Memory Privilege Controller (MPC) peripheral
 	  initialization values from the build in a dedicated section. The section is
 	  stripped from the firmware binary. If the UICR generator image is enabled,
-	  it will include the stripped section in the generated UICR MPCCONF blob.
-	  Currently the UICR generator supports at most one image setting this.
+	  it will include the stripped section in the generated UICR MPCCONF blob,
+	  combined with the sections of other images that set this.
 
 menuconfig NRF_PERIPHCONF_SECTION
 	bool "Global peripheral initialization section"
@@ -149,5 +152,15 @@ config NRF_MPCCONF_API_IN_RAM
 
 	  This is not supported with the default IronSide call driver in Zephyr,
 	  unless it and all of its dependencies are also relocated to be executed from RAM.
+
+config NRF_MPCCONF_GENERATE_ENTRIES
+	bool "Generate MPCCONF entries source file from devicetree"
+	default y if $(dt_nodelabel_enabled,cpuapp_cpucell_ram0x_region)
+	depends on NRF_MPCCONF_SECTION
+	help
+	  Generate a C file containing UICR MPCCONF entries for enabled
+	  devicetree nodes compatible with "nordic,owned-memory".
+
+	  Generated entries always have the LOCK bit set.
 
 endmenu # IronSide SE

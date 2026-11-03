@@ -44,6 +44,22 @@ if(CONFIG_NRF_PERIPHCONF_GENERATE_ENTRIES)
   message(STATUS "Generated ${periphconf_entries_c_file} from ${EDT_PICKLE}")
 endif()
 
+if(CONFIG_NRF_MPCCONF_GENERATE_ENTRIES)
+  set(mpcconf_entries_c_file ${PROJECT_BINARY_DIR}/mpcconf_entries_generated.c)
+  execute_process(
+    COMMAND
+      ${CMAKE_COMMAND} -E env ZEPHYR_BASE=${ZEPHYR_BASE}
+      ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/scripts/gen_mpcconf_entries.py
+      --soc ${CONFIG_SOC}
+      --in-edt-pickle ${EDT_PICKLE}
+      --out-mpcconf-source ${mpcconf_entries_c_file}
+    WORKING_DIRECTORY ${PROJECT_BINARY_DIR}
+    COMMAND_ERROR_IS_FATAL ANY
+  )
+  zephyr_sources(${mpcconf_entries_c_file})
+  message(STATUS "Generated ${mpcconf_entries_c_file} from ${EDT_PICKLE}")
+endif()
+
 if(CONFIG_NRF_PERIPHCONF_SECTION AND NOT SYSBUILD)
   message(WARNING "CONFIG_NRF_PERIPHCONF_SECTION is enabled, but Sysbuild is not being used. "
                   "The global peripheral configuration will not be applied unless artifacts "
