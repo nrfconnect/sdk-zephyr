@@ -48,14 +48,13 @@
 # Example:
 #    -- NORMALIZED_BOARD_TARGET: plank_soc1
 #
-# Note: the samples CMakeLists.txt file is not processed by package helper, so
-#       any 'set(<var> <value>)' specified before 'find_package(Zephyr)' must be
-#       manually applied, for example if the CMakeLists.txt contains:
-#          set(EXTRA_CONF_FILE foo.conf)
-#          find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
-#       the 'foo.conf' must be specified using '-DEXTRA_CONF_FILE=foo.conf'
+# Note: The application CMakeLists.txt is not run in full. Package helper reads only
+#       ${APPLICATION_SOURCE_DIR}/CMakeLists.txt and executes the lines before the
+#       first find_package(Zephyr ...) (the same early settings as a normal configure).
+#       Content after that call is skipped. This feature requires CMake 3.29 or newer;
+#       older CMake versions skip application CMakeLists.txt processing with a WARNING.
 
-cmake_minimum_required(VERSION 3.20.5)
+cmake_minimum_required(VERSION 3.20.0)
 
 # Function for watching print variables.
 # Watching the variables allows package_helper to monitor and print variables
@@ -64,6 +63,35 @@ function(ph_update_watch variable access value list_file stack)
   if(${access} STREQUAL MODIFIED_ACCESS)
     set_property(GLOBAL PROPERTY PH_${variable} ${value})
   endif()
+endfunction()
+
+# Load Zephyr CMake modules passed via MODULES and print any PRINT_VAR values.
+# Used from the find_package(Zephyr) replay hook and when application replay is skipped.
+function(ph_package_helper_load_zephyr_modules)
+  find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE} COMPONENTS zephyr_default:${MODULES})
+  foreach(var ${PRINT_VAR})
+    get_property(val GLOBAL PROPERTY PH_${var})
+    message(STATUS "${var}: ${val}")
+  endforeach()
+endfunction()
+
+# Replay hook for find_package() in application CMakeLists.txt; loads Zephyr then
+# exits script mode so project()/target_* lines in the file are not executed.
+function(zephyr_ph_find_package package_name)
+  if(NOT "${package_name}" STREQUAL "Zephyr")
+    message(FATAL_ERROR
+      "package_helper requires `find_package(Zephyr ...)` as the first "
+      "find_package() call, aborting"
+    )
+  endif()
+  ph_package_helper_load_zephyr_modules()
+  cmake_language(EXIT 0)
+endfunction()
+
+# Replay hook for add_subdirectory() in application CMakeLists.txt preamble.
+function(add_subdirectory)
+  message(WARNING
+    "add_subdirectory() before find_package(Zephyr) is not supported; ignoring.")
 endfunction()
 
 # Find last `-B` and `-S` instances.
@@ -123,9 +151,28 @@ foreach(var ${PRINT_VAR})
 endforeach()
 
 string(REPLACE ";" "," MODULES "${MODULES}")
-find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE} COMPONENTS zephyr_default:${MODULES})
 
-foreach(var ${PRINT_VAR})
-  get_property(val GLOBAL PROPERTY PH_${var})
-  message(STATUS "${var}: ${val}")
-endforeach()
+set(ph_app_cmakelists "${APPLICATION_SOURCE_DIR}/CMakeLists.txt")
+
+if(NOT EXISTS "${ph_app_cmakelists}")
+  message(DEPRECATION "Running package_helper with no application CMakeLists.txt is deprecated.")
+  ph_package_helper_load_zephyr_modules()
+elseif(CMAKE_VERSION VERSION_LESS 3.29.0)
+  message(WARNING
+    "CMake 3.29 or newer is required to process ${ph_app_cmakelists} in package_helper. "
+    "The current version is ${CMAKE_VERSION}; skipping application CMakeLists.txt.")
+    ph_package_helper_load_zephyr_modules()
+else()
+  file(READ "${ph_app_cmakelists}" ph_preamble_code)
+
+  string(REGEX REPLACE "find_package\\(" "zephyr_ph_find_package(" ph_preamble_code "${ph_preamble_code}")
+
+  set(CMAKE_CURRENT_LIST_DIR "${APPLICATION_SOURCE_DIR}")
+  set(CMAKE_CURRENT_SOURCE_DIR "${APPLICATION_SOURCE_DIR}")
+
+  cmake_language(EVAL CODE "${ph_preamble_code}")
+
+  message(FATAL_ERROR
+    "Project (CMakeLists.txt) is not a Zephyr project "
+    "(no `find_package(Zephyr ...)` call)")
+endif()
