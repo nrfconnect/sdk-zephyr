@@ -56,7 +56,7 @@
 # are removed with a warning. Other unsupported preamble may still require manual
 # '-D' settings or a full cmake configure.
 
-cmake_minimum_required(VERSION 3.20.5)
+cmake_minimum_required(VERSION 3.28.0)
 
 # Function for watching print variables.
 # Watching the variables allows package_helper to monitor and print variables
