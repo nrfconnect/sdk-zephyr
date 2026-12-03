@@ -48,12 +48,13 @@
 # Example:
 #    -- NORMALIZED_BOARD_TARGET: plank_soc1
 #
-# Note: the samples CMakeLists.txt file is not processed by package helper, so
-#       any 'set(<var> <value>)' specified before 'find_package(Zephyr)' must be
-#       manually applied, for example if the CMakeLists.txt contains:
-#          set(EXTRA_CONF_FILE foo.conf)
-#          find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
-#       the 'foo.conf' must be specified using '-DEXTRA_CONF_FILE=foo.conf'
+# The application CMakeLists.txt is not run in full. Package helper reads only
+# ${APPLICATION_SOURCE_DIR}/CMakeLists.txt and executes the lines before the
+# first find_package(Zephyr ...) (the same early settings as a normal configure).
+# Content after that call is skipped.
+# find_package() for non-Zephyr packages and add_subdirectory() in the preamble
+# are removed with a warning. Other unsupported preamble may still require manual
+# '-D' settings or a full cmake configure.
 
 cmake_minimum_required(VERSION 3.28.0)
 
@@ -123,6 +124,12 @@ foreach(var ${PRINT_VAR})
 endforeach()
 
 string(REPLACE ";" "," MODULES "${MODULES}")
+
+# Apply app CMakeLists.txt settings before find_package(Zephyr); see
+# package_helper_app_cmake.cmake.
+include(${CMAKE_CURRENT_LIST_DIR}/package_helper_app_cmake.cmake)
+zephyr_package_helper_apply_app_cmake_preamble("${APPLICATION_SOURCE_DIR}")
+
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE} COMPONENTS zephyr_default:${MODULES})
 
 foreach(var ${PRINT_VAR})
