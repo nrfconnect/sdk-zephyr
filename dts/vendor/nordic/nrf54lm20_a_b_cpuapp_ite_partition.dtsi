@@ -1,0 +1,91 @@
+/*
+ * Copyright (c) 2026 Nordic Semiconductor ASA
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * Memory layout for an application running with IronSide TE on nRF54LM20A and nRF54LM20B.
+ *
+ * IronSide TE owns the low end of both memories, so there is no bootloader
+ * partition. Updates are staged in SLOT1, which the reference bundle
+ * configuration sizes for the IronSide TE images rather than as a second
+ * application slot.
+ *
+ * The addresses mirror <ironside_client/layout.h> for the
+ * reference bundle configuration. Only the SLOT1, APPSTORAGE, UROTSTORAGE and
+ * ALTIMAGE sizes, packed against the end of RRAM, and the PSA key slot storage
+ * size are provisioned, in UICR.IRONSIDE.IROT.PARTITIONS and
+ * UICR.IRONSIDE.UROT.KEYSLOTSTORAGESIZE; every other address is derived from
+ * them. The IronSide TE client module checks the result against the placement
+ * rules at build time and against what the device reports at boot.
+ * <hal_nordic>/ironside/te/scripts/read_partitions.py reads a device's layout.
+ */
+
+&cpuapp_sram {
+	/*
+	 * The low 32 KiB of SRAM is secure: IronSide TE state, the boot report and
+	 * the PSA key slots. Key slot storage beyond the reference 1536 bytes is
+	 * reserved above it, moving the non-secure base up by as much.
+	 * The high 4 KiB of SRAM is APP-XRAM.
+	 * The application gets what remains in the middle (511 - 36 = 475 KiB).
+	 * Of that, IronSide TE clears its boot verification stack (32 KiB at
+	 * 0x2007_0000) on every boot and keeps it out of System OFF retention.
+	 */
+	sram_ns: sram@8000 {
+		compatible = "mmio-sram";
+		reg = <0x8000 DT_SIZE_K(475)>;
+		ranges = <0x0 0x8000 DT_SIZE_K(475)>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+	};
+};
+
+&cpuapp_rram {
+	/*
+	 * 0x0000_0000 IronSide TE IRoT (15 KiB)
+	 * 0x0000_3C00 IronSide TE IRoT storage (1 KiB)
+	 * 0x0000_4000 IronSide TE URoT (124 KiB)
+	 * 0x0002_3000 SLOT0, the application (1652 KiB, implicit remainder up to SLOT1)
+	 * 0x001C_0000 SLOT1, update candidate staging (128 KiB)
+	 * 0x001E_0000 APPSTORAGE (64 KiB)
+	 * 0x001F_0000 UROTSTORAGE, secure (4 KiB)
+	 * 0x001F_1000 ALTIMAGE, the alternative image, IronSide DFU by default (48 KiB)
+	 * 0x001F_D000 end of RRAM (total 2036 KiB)
+	 */
+	partitions {
+		ranges;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		slot0_partition: partition@23000 {
+			compatible = "zephyr,mapped-partition";
+			reg = <0x00023000 DT_SIZE_K(1652)>;
+			label = "image-0";
+		};
+
+		slot1_partition: partition@1c0000 {
+			compatible = "zephyr,mapped-partition";
+			reg = <0x001c0000 DT_SIZE_K(128)>;
+			label = "image-1";
+		};
+
+		storage_partition: partition@1e0000 {
+			compatible = "zephyr,mapped-partition";
+			reg = <0x001e0000 DT_SIZE_K(64)>;
+			label = "storage";
+		};
+
+		urotstorage_partition: partition@1f0000 {
+			compatible = "zephyr,mapped-partition";
+			reg = <0x001f0000 DT_SIZE_K(4)>;
+			label = "urotstorage";
+		};
+
+		altimage_partition: partition@1f1000 {
+			compatible = "zephyr,mapped-partition";
+			reg = <0x001f1000 DT_SIZE_K(48)>;
+			label = "altimage";
+		};
+	};
+};

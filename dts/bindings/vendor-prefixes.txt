@@ -261,6 +261,7 @@ facebook	Facebook (deprecated, use meta)
 fairphone	Fairphone B.V.
 fanke	FANKE Technology Co., Ltd.
 faraday	Faraday Technology Corporation
+fastbit	Fastbit Embedded Technologies
 fastrax	Fastrax Oy
 fcs	Fairchild Semiconductor
 feixin	Shenzhen Feixin Photoelectic Co., Ltd
@@ -343,6 +344,7 @@ iar	IAR Systems AB
 ibm	International Business Machines (IBM)
 iclegend	Iclegend Microelectronics Co., Ltd.
 icplus	IC Plus Corp.
+id8	ID8 Engineering AB
 idt	Integrated Device Technologies, Inc.
 ifi	Ingenieurburo Fur Ic-Technologie (I/F/I)
 ilitek	ILI Technology Corporation (ILITEK)
