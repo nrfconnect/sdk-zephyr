@@ -40,7 +40,7 @@ uint32_t ztls_get_session_count(void);
 K_THREAD_STACK_DEFINE(tls_test_work_queue_stack, TLS_TEST_WORK_QUEUE_STACK_SIZE);
 static struct k_work_q tls_test_work_queue;
 
-int c_sock = -1, c_sock_2 = -1, s_sock = -1, new_sock = -1;
+int c_sock = -1, c_sock_2 = -1, s_sock = -1, new_sock = -1, new_sock_2 = -1;
 
 static void test_work_reschedule(struct k_work_delayable *dwork,
 				 k_timeout_t delay)
@@ -202,6 +202,11 @@ static void test_sockets_close(void)
 		test_close(new_sock);
 		new_sock = -1;
 	}
+
+	if (new_sock_2 >= 0) {
+		test_close(new_sock_2);
+		new_sock_2 = -1;
+	}
 }
 
 static void test_eof(int sock)
@@ -311,7 +316,7 @@ static void client_connect_work_handler(struct k_work *work)
 		     sizeof(struct net_sockaddr_in) : sizeof(struct net_sockaddr_in6));
 }
 
-static void dtls_client_connect_send_work_handler(struct k_work *work)
+static void client_connect_send_work_handler(struct k_work *work)
 {
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
 	struct connect_data *data =
@@ -409,7 +414,7 @@ static void test_prepare_dtls_connection(net_sa_family_t family)
 
 	test_data.sock = c_sock;
 	test_data.addr = &s_saddr;
-	k_work_init_delayable(&test_data.work, dtls_client_connect_send_work_handler);
+	k_work_init_delayable(&test_data.work, client_connect_send_work_handler);
 	test_work_reschedule(&test_data.work, K_NO_WAIT);
 
 	/* DTLS has no separate call like accept() to know when the handshake
@@ -941,6 +946,473 @@ ZTEST(net_socket_tls, test_close_while_recv)
 	k_sleep(TCP_TEARDOWN_TIMEOUT);
 }
 
+#define STOP_TEST_RCVTIMEO_S 2
+#define STOP_TEST_POLL_TIMEOUT_MS 2000
+#define STOP_TEST_WAKE_LIMIT_MS (STOP_TEST_RCVTIMEO_S * MSEC_PER_SEC / 2)
+#define STOPPER_JOIN_TIMEOUT K_SECONDS(STOP_TEST_RCVTIMEO_S + 1)
+#define STOPPER_STACK_SIZE 4096U
+#define STOPPER_PRIORITY (CONFIG_ZTEST_THREAD_PRIORITY - 1)
+
+static K_THREAD_STACK_DEFINE(stopper_stack, STOPPER_STACK_SIZE);
+static struct k_thread stopper_thread;
+static bool stopper_started;
+static int stopper_ret;
+static int stopper_errno;
+static int reopened_sock = -1;
+
+static void stopper_close(void *p1, void *p2, void *p3)
+{
+	int *sock = p1;
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	k_thread_priority_set(k_current_get(), STOPPER_PRIORITY);
+	stopper_ret = zsock_close(*sock);
+	stopper_errno = errno;
+	*sock = -1;
+}
+
+static void stopper_close_and_reopen(void *p1, void *p2, void *p3)
+{
+	stopper_close(p1, p2, p3);
+
+	reopened_sock = zsock_socket(NET_AF_INET6, NET_SOCK_DGRAM, NET_IPPROTO_DTLS_1_2);
+}
+
+static void test_set_stop_rcvtimeo(int sock)
+{
+	struct timeval optval = {
+		.tv_sec = STOP_TEST_RCVTIMEO_S,
+	};
+
+	zassert_ok(zsock_setsockopt(sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_RCVTIMEO, &optval,
+				    sizeof(optval)),
+		   "setsockopt() failed (%d)", errno);
+}
+
+static void test_expect_early_wake(uint32_t timestamp)
+{
+	uint32_t elapsed = k_uptime_get_32() - timestamp;
+
+	zexpect_true(elapsed < STOP_TEST_WAKE_LIMIT_MS,
+		     "zsock_recv() returned only after %u ms", elapsed);
+}
+
+static void test_start_stopper_at(k_thread_entry_t stop_fn, int *sock, int prio)
+{
+	(void)k_thread_create(&stopper_thread, stopper_stack, K_THREAD_STACK_SIZEOF(stopper_stack),
+			      stop_fn, sock, NULL, NULL, prio, 0, K_NO_WAIT);
+	stopper_started = true;
+}
+
+static void test_start_stopper(k_thread_entry_t stop_fn, int *sock)
+{
+	test_start_stopper_at(stop_fn, sock, K_LOWEST_APPLICATION_THREAD_PRIO);
+}
+
+static int test_wait_stopper(void)
+{
+	int ret;
+
+	ret = k_thread_join(&stopper_thread, STOPPER_JOIN_TIMEOUT);
+	if (ret != 0) {
+		k_thread_abort(&stopper_thread);
+	}
+
+	return ret;
+}
+
+static void test_join_stopper(void)
+{
+	zassert_ok(test_wait_stopper(), "Stop call did not return");
+	zexpect_ok(stopper_ret, "Stop call failed (%d)", stopper_errno);
+}
+
+static void test_stop_while_recv(int *sock, k_thread_entry_t stop_fn, ssize_t expected_ret,
+				 int expected_errno)
+{
+	uint8_t rx_buf;
+	uint32_t timestamp;
+	ssize_t ret;
+	int err;
+
+	test_set_stop_rcvtimeo(*sock);
+	test_start_stopper(stop_fn, sock);
+
+	timestamp = k_uptime_get_32();
+	ret = zsock_recv(*sock, &rx_buf, sizeof(rx_buf), 0);
+	err = errno;
+	test_expect_early_wake(timestamp);
+
+	test_join_stopper();
+	zexpect_equal(ret, expected_ret, "Unexpected zsock_recv() result: %zd", ret);
+	if (ret < 0) {
+		zexpect_equal(err, expected_errno, "Unexpected errno value: %d", err);
+	}
+}
+
+ZTEST(net_socket_tls, test_close_while_recv_closer_first)
+{
+	test_prepare_tls_connection(NET_AF_INET6);
+
+	test_stop_while_recv(&new_sock, stopper_close, -1, EINTR);
+
+	test_sockets_close();
+
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
+ZTEST(net_socket_tls, test_close_while_recv_waitall_partial)
+{
+	struct zsock_pollfd fds = {
+		.events = ZSOCK_POLLIN,
+	};
+	uint8_t rx_buf[2];
+	uint8_t tx_buf = 0;
+	uint32_t timestamp;
+	ssize_t ret;
+
+	test_prepare_tls_connection(NET_AF_INET6);
+	test_set_stop_rcvtimeo(new_sock);
+
+	test_send(c_sock, &tx_buf, sizeof(tx_buf), 0);
+	fds.fd = new_sock;
+	zassert_equal(zsock_poll(&fds, 1, STOP_TEST_POLL_TIMEOUT_MS), 1,
+		      "poll() did not report data");
+
+	test_start_stopper(stopper_close, &new_sock);
+
+	timestamp = k_uptime_get_32();
+	ret = zsock_recv(fds.fd, rx_buf, sizeof(rx_buf), ZSOCK_MSG_WAITALL);
+	test_expect_early_wake(timestamp);
+
+	test_join_stopper();
+	zexpect_equal(ret, sizeof(tx_buf), "Unexpected zsock_recv() result: %zd, errno %d", ret,
+		      errno);
+
+	test_sockets_close();
+
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
+ZTEST(net_socket_tls, test_dtls_server_close_while_recv)
+{
+	test_prepare_dtls_connection(NET_AF_INET6);
+
+	test_stop_while_recv(&s_sock, stopper_close, -1, EINTR);
+}
+
+ZTEST(net_socket_tls, test_dtls_client_close_while_recv)
+{
+	test_prepare_dtls_connection(NET_AF_INET6);
+
+	test_stop_while_recv(&c_sock, stopper_close, -1, EINTR);
+}
+
+ZTEST(net_socket_tls, test_dtls_server_close_while_recv_slot_reused)
+{
+	struct net_sockaddr_in6 addr = {
+		.sin6_family = NET_AF_INET6,
+		.sin6_addr = NET_IN6ADDR_LOOPBACK_INIT,
+	};
+
+	test_prepare_dtls_connection(NET_AF_INET6);
+
+	test_stop_while_recv(&s_sock, stopper_close_and_reopen, -1, EINTR);
+
+	zassert_true(reopened_sock >= 0, "socket() failed");
+	test_bind(reopened_sock, (struct net_sockaddr *)&addr, sizeof(addr));
+	test_close(reopened_sock);
+	reopened_sock = -1;
+}
+
+ZTEST(net_socket_tls, test_dtls_server_close_while_recv_closer_last)
+{
+	struct close_data close_work_data;
+	uint8_t rx_buf;
+	uint32_t timestamp;
+	ssize_t ret;
+
+	test_prepare_dtls_connection(NET_AF_INET6);
+	test_set_stop_rcvtimeo(s_sock);
+
+	k_work_init_delayable(&close_work_data.work, close_work);
+	close_work_data.fd = &s_sock;
+	test_work_reschedule(&close_work_data.work, K_NO_WAIT);
+
+	timestamp = k_uptime_get_32();
+	ret = zsock_recv(s_sock, &rx_buf, sizeof(rx_buf), 0);
+	test_expect_early_wake(timestamp);
+	zexpect_equal(ret, -1, "zsock_recv() did not return error");
+	zexpect_equal(errno, EINTR, "Unexpected errno value: %d", errno);
+
+	test_work_wait(&close_work_data.work);
+}
+
+static void stopper_shutdown_rd(void *p1, void *p2, void *p3)
+{
+	int *sock = p1;
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	k_thread_priority_set(k_current_get(), STOPPER_PRIORITY);
+	stopper_ret = zsock_shutdown(*sock, ZSOCK_SHUT_RD);
+	stopper_errno = errno;
+}
+
+static void test_eof_after_shutdown_rd(int sock)
+{
+	struct zsock_pollfd fds = {
+		.fd = sock,
+		.events = ZSOCK_POLLIN,
+	};
+	uint8_t rx_buf;
+	ssize_t ret;
+
+	ret = zsock_poll(&fds, 1, STOP_TEST_POLL_TIMEOUT_MS);
+	zexpect_equal(ret, 1, "Unexpected zsock_poll() result: %zd", ret);
+	zexpect_true((fds.revents & ZSOCK_POLLIN) != 0, "Unexpected revents 0x%x", fds.revents);
+
+	ret = zsock_recv(sock, &rx_buf, sizeof(rx_buf), ZSOCK_MSG_DONTWAIT);
+	zexpect_equal(ret, 0, "Unexpected zsock_recv() result: %zd, errno %d", ret, errno);
+}
+
+ZTEST(net_socket_tls, test_dtls_server_shutdown_rd_while_recv)
+{
+	test_prepare_dtls_connection(NET_AF_INET6);
+
+	test_stop_while_recv(&s_sock, stopper_shutdown_rd, 0, 0);
+	test_eof_after_shutdown_rd(s_sock);
+}
+
+ZTEST(net_socket_tls, test_dtls_client_shutdown_rd_while_recv)
+{
+	test_prepare_dtls_connection(NET_AF_INET6);
+
+	test_stop_while_recv(&c_sock, stopper_shutdown_rd, 0, 0);
+	test_eof_after_shutdown_rd(c_sock);
+}
+
+ZTEST(net_socket_tls, test_dtls_server_shutdown_rd_no_session)
+{
+	struct net_sockaddr_in6 s_saddr;
+	int role = ZSOCK_TLS_DTLS_ROLE_SERVER;
+
+	prepare_sock_dtls_v6(MY_IPV6_ADDR, ANY_PORT, &s_sock, &s_saddr, NET_IPPROTO_DTLS_1_2);
+	test_config_psk(s_sock, -1);
+	zassert_ok(zsock_setsockopt(s_sock, ZSOCK_SOL_TLS, ZSOCK_TLS_DTLS_ROLE, &role,
+				    sizeof(role)),
+		   "setsockopt() failed (%d)", errno);
+	test_bind(s_sock, (struct net_sockaddr *)&s_saddr, sizeof(s_saddr));
+
+	zassert_ok(zsock_shutdown(s_sock, ZSOCK_SHUT_RD), "shutdown() failed (%d)", errno);
+	test_eof_after_shutdown_rd(s_sock);
+}
+
+ZTEST(net_socket_tls, test_dtls_client_shutdown_rd_unconnected)
+{
+	struct net_sockaddr_in6 c_saddr;
+	struct zsock_pollfd fds = {
+		.events = ZSOCK_POLLIN,
+	};
+	uint8_t rx_buf;
+	ssize_t ret;
+
+	prepare_sock_dtls_v6(MY_IPV6_ADDR, ANY_PORT, &c_sock, &c_saddr, NET_IPPROTO_DTLS_1_2);
+	test_config_psk(-1, c_sock);
+
+	zassert_ok(zsock_shutdown(c_sock, ZSOCK_SHUT_RD), "shutdown() failed (%d)", errno);
+
+	fds.fd = c_sock;
+	ret = zsock_poll(&fds, 1, STOP_TEST_POLL_TIMEOUT_MS);
+	zexpect_equal(ret, 1, "Unexpected zsock_poll() result: %zd", ret);
+	zexpect_true((fds.revents & ZSOCK_POLLHUP) != 0, "Unexpected revents 0x%x", fds.revents);
+
+	ret = zsock_recv(c_sock, &rx_buf, sizeof(rx_buf), ZSOCK_MSG_DONTWAIT);
+	zexpect_equal(ret, 0, "Unexpected zsock_recv() result: %zd, errno %d", ret, errno);
+}
+
+#define STOPPER_SPARE_SOCKS 2U
+#define STOPPER_PEND_POLL_INTERVAL K_MSEC(10)
+#define STOPPER_PEND_POLL_COUNT 200U
+
+static int spare_socks[STOPPER_SPARE_SOCKS];
+
+static void test_open_spare_socks(void)
+{
+	for (size_t i = 0U; i < ARRAY_SIZE(spare_socks); i++) {
+		spare_socks[i] = zsock_socket(NET_AF_INET6, NET_SOCK_DGRAM, NET_IPPROTO_UDP);
+		zassert_true(spare_socks[i] >= 0, "socket() failed");
+	}
+}
+
+static void test_close_spare_socks(void)
+{
+	for (size_t i = 0U; i < ARRAY_SIZE(spare_socks); i++) {
+		(void)zsock_close(spare_socks[i]);
+	}
+}
+
+static void stopper_accept(void *p1, void *p2, void *p3)
+{
+	struct net_sockaddr_storage addr = { 0 };
+	net_socklen_t addrlen = sizeof(addr);
+	int *sock = p1;
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	stopper_ret = zsock_accept(*sock, net_sad(&addr), &addrlen);
+	stopper_errno = errno;
+}
+
+static void stopper_close_listener(void *p1, void *p2, void *p3)
+{
+	stopper_close(p1, p2, p3);
+	test_close_spare_socks();
+
+	reopened_sock = zsock_socket(NET_AF_INET6, NET_SOCK_STREAM, NET_IPPROTO_TLS_1_2);
+}
+
+static int test_close_reopened(void)
+{
+	int ret;
+
+	test_start_stopper(stopper_close, &reopened_sock);
+
+	ret = test_wait_stopper();
+	if (ret != 0) {
+		reopened_sock = -1;
+	}
+
+	return ret;
+}
+
+static void test_prepare_tls_listener(struct net_sockaddr_in6 *s_saddr)
+{
+	net_socklen_t addrlen = sizeof(*s_saddr);
+
+	prepare_sock_tls_v6(MY_IPV6_ADDR, ANY_PORT, &s_sock, s_saddr, NET_IPPROTO_TLS_1_2);
+	test_config_psk(s_sock, -1);
+	test_bind(s_sock, (struct net_sockaddr *)s_saddr, sizeof(*s_saddr));
+	test_listen(s_sock);
+	zassert_ok(zsock_getsockname(s_sock, (struct net_sockaddr *)s_saddr, &addrlen),
+		   "getsockname() failed (%d)", errno);
+}
+
+ZTEST(net_socket_tls, test_close_while_accept_new_socket)
+{
+	struct net_sockaddr_in6 s_saddr;
+	struct net_sockaddr_storage addr = { 0 };
+	net_socklen_t addrlen = sizeof(addr);
+	const struct fd_op_vtable *vtable;
+	void *listener_obj;
+	bool reused;
+	int accept_ret, accept_errno;
+	int close_join, close_ret, close_errno, reopened_join;
+
+	test_open_spare_socks();
+	test_prepare_tls_listener(&s_saddr);
+
+	listener_obj = zvfs_get_fd_obj_and_vtable(s_sock, &vtable, NULL);
+	zassert_not_null(listener_obj, "no object for the listener");
+
+	test_start_stopper(stopper_close_listener, &s_sock);
+
+	accept_ret = zsock_accept(s_sock, net_sad(&addr), &addrlen);
+	accept_errno = errno;
+
+	close_join = test_wait_stopper();
+	close_ret = stopper_ret;
+	close_errno = stopper_errno;
+	reused = (reopened_sock >= 0) &&
+		 (zvfs_get_fd_obj_and_vtable(reopened_sock, &vtable, NULL) == listener_obj);
+
+	reopened_join = test_close_reopened();
+
+	zassert_ok(close_join, "close() of the listener did not return");
+	zassert_ok(close_ret, "close() of the listener failed (%d)", close_errno);
+	zassert_true(reused, "the new socket did not take the listener's TLS context");
+	zexpect_equal(accept_ret, -1, "accept() did not return error");
+	zexpect_equal(accept_errno, EINTR, "Unexpected errno value: %d", accept_errno);
+	zexpect_ok(reopened_join, "close() of the new socket did not return");
+	zexpect_ok(stopper_ret, "close() of the new socket failed (%d)", stopper_errno);
+
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
+ZTEST(net_socket_tls, test_close_while_accept_slot_reused)
+{
+	struct net_sockaddr_in6 s_saddr;
+	struct net_sockaddr_in6 c_saddr;
+	const struct fd_op_vtable *vtable;
+	struct k_mutex *lock;
+	void *listener_obj;
+	bool waits_on_lock = false;
+	bool reused;
+	int connect_ret, close_ret, unlock_ret;
+	int accept_join, accept_ret, accept_errno, reopened_join;
+
+	test_open_spare_socks();
+	test_prepare_tls_listener(&s_saddr);
+	prepare_sock_tcp_v6(MY_IPV6_ADDR, ANY_PORT, &c_sock, &c_saddr);
+
+	listener_obj = zvfs_get_fd_obj_and_vtable(s_sock, &vtable, &lock);
+	zassert_not_null(listener_obj, "no object for the listener");
+
+	test_start_stopper_at(stopper_accept, &s_sock, STOPPER_PRIORITY);
+	k_yield();
+
+	zassert_ok(k_mutex_lock(lock, K_FOREVER), "k_mutex_lock() failed");
+
+	connect_ret = zsock_connect(c_sock, (struct net_sockaddr *)&s_saddr, sizeof(s_saddr));
+
+	/* No socket call shows that accept() has taken the connection and now
+	 * waits for the listener's lock, so check the lock's wait queue.
+	 */
+	for (unsigned int i = 0U; i < STOPPER_PEND_POLL_COUNT; i++) {
+		if (stopper_thread.base.pended_on == &lock->wait_q) {
+			waits_on_lock = true;
+			break;
+		}
+
+		k_sleep(STOPPER_PEND_POLL_INTERVAL);
+	}
+
+	close_ret = zsock_close(s_sock);
+	s_sock = -1;
+	test_close_spare_socks();
+	reopened_sock = zsock_socket(NET_AF_INET6, NET_SOCK_STREAM, NET_IPPROTO_TLS_1_2);
+	reused = (reopened_sock >= 0) &&
+		 (zvfs_get_fd_obj_and_vtable(reopened_sock, &vtable, NULL) == listener_obj);
+
+	unlock_ret = k_mutex_unlock(lock);
+
+	accept_join = test_wait_stopper();
+	accept_ret = stopper_ret;
+	accept_errno = stopper_errno;
+	if ((accept_join == 0) && (accept_ret >= 0)) {
+		(void)zsock_close(accept_ret);
+	}
+
+	reopened_join = test_close_reopened();
+
+	zassert_ok(unlock_ret, "k_mutex_unlock() failed");
+	zassert_ok(connect_ret, "connect() failed");
+	zassert_true(waits_on_lock, "accept() did not wait for the listener's lock");
+	zassert_ok(close_ret, "close() of the listener failed");
+	zassert_true(reused, "the new socket did not take the listener's TLS context");
+	zassert_ok(accept_join, "accept() did not return");
+	zexpect_equal(accept_ret, -1, "accept() did not return error");
+	zexpect_equal(accept_errno, EINTR, "Unexpected errno value: %d", accept_errno);
+	zexpect_ok(reopened_join, "close() of the new socket did not return");
+	zexpect_ok(stopper_ret, "close() of the new socket failed (%d)", stopper_errno);
+
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
 ZTEST(net_socket_tls, test_connect_timeout)
 {
 	struct net_sockaddr_in6 c_saddr;
@@ -1145,6 +1617,407 @@ ZTEST(net_socket_tls, test_accept_invalid_handshake_data)
 	new_sock = zsock_accept(s_sock, NULL, NULL);
 	zassert_equal(new_sock, -1, "zsock_accept() did not return error");
 	zassert_equal(errno, ECONNABORTED, "Unexpected errno value: %d", errno);
+
+	test_sockets_close();
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
+static void test_prepare_deferred_handshake_server(struct net_sockaddr_in6 *s_saddr)
+{
+	int optval = 0;
+
+	prepare_sock_tls_v6(MY_IPV6_ADDR, ANY_PORT, &s_sock, s_saddr, NET_IPPROTO_TLS_1_2);
+	test_config_psk(s_sock, -1);
+	zassert_ok(zsock_setsockopt(s_sock, ZSOCK_SOL_TLS, ZSOCK_TLS_HANDSHAKE_ON_ACCEPT, &optval,
+				    sizeof(optval)),
+		   "setsockopt() failed (%d)", errno);
+	test_bind(s_sock, (struct net_sockaddr *)s_saddr, sizeof(*s_saddr));
+	test_listen(s_sock);
+}
+
+static void test_start_deferred_handshake_client(struct connect_data *data,
+						 struct net_sockaddr_in6 *s_saddr)
+{
+	struct net_sockaddr_in6 c_saddr;
+
+	prepare_sock_tls_v6(MY_IPV6_ADDR, ANY_PORT, &c_sock, &c_saddr, NET_IPPROTO_TLS_1_2);
+	test_config_psk(-1, c_sock);
+
+	/* Connect and send one byte once the handshake is complete. */
+	data->sock = c_sock;
+	data->addr = (struct net_sockaddr *)s_saddr;
+	k_work_init_delayable(&data->work, client_connect_send_work_handler);
+	test_work_reschedule(&data->work, K_NO_WAIT);
+}
+
+ZTEST(net_socket_tls, test_handshake_on_accept_sockopt)
+{
+	struct net_sockaddr_in6 saddr;
+	net_socklen_t optlen = sizeof(int);
+	int optval;
+
+	prepare_sock_tls_v6(MY_IPV6_ADDR, ANY_PORT, &s_sock, &saddr, NET_IPPROTO_TLS_1_2);
+	prepare_sock_dtls_v6(MY_IPV6_ADDR, ANY_PORT, &c_sock, &saddr, NET_IPPROTO_DTLS_1_2);
+
+	zassert_ok(zsock_getsockopt(s_sock, ZSOCK_SOL_TLS, ZSOCK_TLS_HANDSHAKE_ON_ACCEPT, &optval,
+				    &optlen));
+	zassert_equal(optval, 1, "Handshake on accept should be the default");
+
+	optval = 0;
+	zassert_ok(zsock_setsockopt(s_sock, ZSOCK_SOL_TLS, ZSOCK_TLS_HANDSHAKE_ON_ACCEPT, &optval,
+				    sizeof(optval)));
+	optval = 1;
+	zassert_ok(zsock_getsockopt(s_sock, ZSOCK_SOL_TLS, ZSOCK_TLS_HANDSHAKE_ON_ACCEPT, &optval,
+				    &optlen));
+	zassert_equal(optval, 0, "Option was not cleared");
+
+	zassert_equal(zsock_setsockopt(s_sock, ZSOCK_SOL_TLS, ZSOCK_TLS_HANDSHAKE_ON_ACCEPT,
+				       &optval, sizeof(optval) - 1),
+		      -1);
+	zassert_equal(errno, EINVAL, "Unexpected errno value: %d", errno);
+
+	zassert_equal(zsock_setsockopt(c_sock, ZSOCK_SOL_TLS, ZSOCK_TLS_HANDSHAKE_ON_ACCEPT,
+				       &optval, sizeof(optval)),
+		      -1);
+	zassert_equal(errno, ENOPROTOOPT, "Unexpected errno value: %d", errno);
+
+	test_sockets_close();
+}
+
+ZTEST(net_socket_tls, test_accept_deferred_handshake)
+{
+	struct net_sockaddr_in6 s_saddr;
+	struct net_sockaddr_in6 c_saddr;
+	net_socklen_t optlen = sizeof(int);
+	struct zsock_pollfd fds[1];
+	uint32_t timestamp;
+	uint8_t rx_buf;
+	int optval;
+	int ret;
+
+	test_prepare_deferred_handshake_server(&s_saddr);
+
+	/* A client that connects at TCP level and sends nothing. */
+	prepare_sock_tcp_v6(MY_IPV6_ADDR, ANY_PORT, &c_sock, &c_saddr);
+	test_connect(c_sock, (struct net_sockaddr *)&s_saddr, sizeof(s_saddr));
+
+	timestamp = k_uptime_get_32();
+	test_accept(s_sock, &new_sock, NULL, NULL);
+	zassert_true(k_uptime_get_32() - timestamp <= 100, "accept() waited for the handshake");
+
+	zassert_ok(zsock_getsockopt(new_sock, ZSOCK_SOL_TLS, ZSOCK_TLS_HANDSHAKE_ON_ACCEPT, &optval,
+				    &optlen));
+	zassert_equal(optval, 0, "Accepted socket did not inherit the option");
+
+	ret = zsock_recv(new_sock, &rx_buf, sizeof(rx_buf), ZSOCK_MSG_DONTWAIT);
+	zassert_equal(ret, -1, "zsock_recv() should've failed");
+	zassert_equal(errno, EAGAIN, "Unexpected errno value: %d", errno);
+
+	ret = zsock_send(new_sock, TEST_STR_SMALL, sizeof(TEST_STR_SMALL), ZSOCK_MSG_DONTWAIT);
+	zassert_equal(ret, -1, "zsock_send() should've failed");
+	zassert_equal(errno, EAGAIN, "Unexpected errno value: %d", errno);
+
+	/* Neither readable nor writable while the handshake is in progress. */
+	fds[0].fd = new_sock;
+	fds[0].events = ZSOCK_POLLIN | ZSOCK_POLLOUT;
+	ret = zsock_poll(fds, 1, 0);
+	zassert_equal(ret, 0, "Unexpected poll() event");
+
+	k_msleep(CONFIG_NET_SOCKETS_TLS_CONNECT_TIMEOUT);
+
+	ret = zsock_poll(fds, 1, 0);
+	zassert_equal(ret, 1, "poll() should've report event");
+	zassert_true(fds[0].revents & ZSOCK_POLLERR, "No POLLERR event");
+
+	ret = zsock_recv(new_sock, &rx_buf, sizeof(rx_buf), ZSOCK_MSG_DONTWAIT);
+	zassert_equal(ret, -1, "zsock_recv() should've failed");
+	zassert_equal(errno, ETIMEDOUT, "Unexpected errno value: %d", errno);
+
+	test_sockets_close();
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
+ZTEST(net_socket_tls, test_deferred_handshake_poll)
+{
+	struct net_sockaddr_in6 s_saddr;
+	struct connect_data test_data;
+	struct zsock_pollfd fds[1];
+	uint8_t rx_buf[sizeof(TEST_STR_SMALL) - 1];
+	int ret;
+
+	test_prepare_deferred_handshake_server(&s_saddr);
+	test_start_deferred_handshake_client(&test_data, &s_saddr);
+
+	test_accept(s_sock, &new_sock, NULL, NULL);
+
+	/* POLLOUT is reported once poll() has completed the handshake. */
+	fds[0].fd = new_sock;
+	fds[0].events = ZSOCK_POLLOUT;
+	ret = zsock_poll(fds, 1, 1000);
+	zassert_equal(ret, 1, "poll() should've report event");
+	zassert_equal(fds[0].revents, ZSOCK_POLLOUT, "No POLLOUT event");
+
+	/* POLLIN is reported once the client's data is available. */
+	fds[0].events = ZSOCK_POLLIN;
+	ret = zsock_poll(fds, 1, 1000);
+	zassert_equal(ret, 1, "poll() should've report event");
+	zassert_equal(fds[0].revents, ZSOCK_POLLIN, "No POLLIN event");
+
+	ret = zsock_recv(new_sock, rx_buf, sizeof(rx_buf), ZSOCK_MSG_DONTWAIT);
+	zassert_equal(ret, 1, "zsock_recv() failed");
+
+	test_work_wait(&test_data.work);
+
+	test_send(new_sock, TEST_STR_SMALL, sizeof(TEST_STR_SMALL) - 1, 0);
+	ret = zsock_recv(c_sock, rx_buf, sizeof(rx_buf), ZSOCK_MSG_WAITALL);
+	zassert_equal(ret, sizeof(TEST_STR_SMALL) - 1, "zsock_recv() failed");
+	zassert_mem_equal(rx_buf, TEST_STR_SMALL, ret, "Invalid data received");
+
+	test_sockets_close();
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
+ZTEST(net_socket_tls, test_deferred_handshake_poll_small_window)
+{
+	struct net_sockaddr_in6 s_saddr;
+	struct net_sockaddr_in6 c_saddr;
+	struct connect_data test_data;
+	struct zsock_pollfd fds[1];
+	int rcvbuf = 32;
+	int ret;
+
+	test_prepare_deferred_handshake_server(&s_saddr);
+
+	/* A receive window smaller than the server's first flight makes the
+	 * server's handshake stop on WANT_WRITE, with the client waiting for the
+	 * rest of the flight and sending nothing.
+	 */
+	prepare_sock_tls_v6(MY_IPV6_ADDR, ANY_PORT, &c_sock, &c_saddr, NET_IPPROTO_TLS_1_2);
+	test_config_psk(-1, c_sock);
+	zassert_ok(zsock_setsockopt(c_sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_RCVBUF, &rcvbuf,
+				    sizeof(rcvbuf)),
+		   "setsockopt() failed (%d)", errno);
+
+	test_data.sock = c_sock;
+	test_data.addr = (struct net_sockaddr *)&s_saddr;
+	k_work_init_delayable(&test_data.work, client_connect_send_work_handler);
+	test_work_reschedule(&test_data.work, K_NO_WAIT);
+
+	test_accept(s_sock, &new_sock, NULL, NULL);
+
+	/* poll() has to wait for the window to open, not for the client. */
+	fds[0].fd = new_sock;
+	fds[0].events = ZSOCK_POLLOUT;
+	ret = zsock_poll(fds, 1, 1000);
+	zassert_equal(ret, 1, "poll() should've report event");
+	zassert_equal(fds[0].revents, ZSOCK_POLLOUT, "No POLLOUT event (revents 0x%x)",
+		      fds[0].revents);
+
+	test_work_wait(&test_data.work);
+
+	test_sockets_close();
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
+ZTEST(net_socket_tls, test_deferred_handshake_poll_small_window_no_data)
+{
+	struct net_sockaddr_in6 s_saddr;
+	struct net_sockaddr_in6 c_saddr;
+	struct connect_data test_data;
+	struct zsock_pollfd fds[1];
+	uint32_t timestamp;
+	int rcvbuf = 32;
+	int ret;
+
+	test_prepare_deferred_handshake_server(&s_saddr);
+
+	/* The server's last handshake step stops on WANT_WRITE, see above, and
+	 * the client sends no data once the handshake has completed.
+	 */
+	prepare_sock_tls_v6(MY_IPV6_ADDR, ANY_PORT, &c_sock, &c_saddr, NET_IPPROTO_TLS_1_2);
+	test_config_psk(-1, c_sock);
+	zassert_ok(zsock_setsockopt(c_sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_RCVBUF, &rcvbuf,
+				    sizeof(rcvbuf)),
+		   "setsockopt() failed (%d)", errno);
+
+	test_data.sock = c_sock;
+	test_data.addr = (struct net_sockaddr *)&s_saddr;
+	k_work_init_delayable(&test_data.work, client_connect_work_handler);
+	test_work_reschedule(&test_data.work, K_NO_WAIT);
+
+	test_accept(s_sock, &new_sock, NULL, NULL);
+
+	/* poll() completes the handshake and then sleeps until its timeout,
+	 * it must not keep waking up on the writable socket.
+	 */
+	timestamp = k_uptime_get_32();
+	fds[0].fd = new_sock;
+	fds[0].events = ZSOCK_POLLIN;
+	ret = zsock_poll(fds, 1, 100);
+	zassert_equal(ret, 0, "poll() should've timed out (revents 0x%x)", fds[0].revents);
+	zassert_true(k_uptime_get_32() - timestamp >= 100, "poll() returned too early");
+
+	test_work_wait(&test_data.work);
+
+	fds[0].events = ZSOCK_POLLOUT;
+	ret = zsock_poll(fds, 1, 0);
+	zassert_equal(ret, 1, "poll() should've report event");
+	zassert_equal(fds[0].revents, ZSOCK_POLLOUT, "No POLLOUT event (revents 0x%x)",
+		      fds[0].revents);
+
+	test_sockets_close();
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
+ZTEST(net_socket_tls, test_deferred_handshake_silent_client)
+{
+	struct net_sockaddr_in6 s_saddr;
+	struct net_sockaddr_in6 c_saddr;
+	struct connect_data test_data;
+	struct zsock_pollfd fds[2];
+	uint32_t timestamp;
+	uint8_t rx_buf;
+	int ret;
+
+	test_prepare_deferred_handshake_server(&s_saddr);
+
+	/* A client that connects at TCP level and sends nothing. */
+	prepare_sock_tcp_v6(MY_IPV6_ADDR, ANY_PORT, &c_sock_2, &c_saddr);
+	test_connect(c_sock_2, (struct net_sockaddr *)&s_saddr, sizeof(s_saddr));
+	test_accept(s_sock, &new_sock, NULL, NULL);
+
+	timestamp = k_uptime_get_32();
+
+	test_start_deferred_handshake_client(&test_data, &s_saddr);
+	test_accept(s_sock, &new_sock_2, NULL, NULL);
+
+	fds[0].fd = new_sock;
+	fds[0].events = ZSOCK_POLLIN;
+	fds[1].fd = new_sock_2;
+	fds[1].events = ZSOCK_POLLIN;
+	ret = zsock_poll(fds, 2, 1000);
+	zassert_equal(ret, 1, "poll() should've report one event");
+	zassert_equal(fds[0].revents, 0, "Unexpected event on the silent client");
+	zassert_equal(fds[1].revents, ZSOCK_POLLIN, "No POLLIN event");
+	zassert_true(k_uptime_get_32() - timestamp < CONFIG_NET_SOCKETS_TLS_CONNECT_TIMEOUT,
+		     "The silent client delayed the second one");
+
+	ret = zsock_recv(new_sock_2, &rx_buf, sizeof(rx_buf), ZSOCK_MSG_DONTWAIT);
+	zassert_equal(ret, 1, "zsock_recv() failed");
+
+	test_work_wait(&test_data.work);
+
+	test_sockets_close();
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
+ZTEST(net_socket_tls, test_deferred_handshake_invalid_handshake_data)
+{
+	struct net_sockaddr_in6 s_saddr;
+	struct net_sockaddr_in6 c_saddr;
+	net_socklen_t optlen = sizeof(int);
+	struct zsock_pollfd fds[1];
+	uint8_t rx_buf;
+	int optval;
+	int ret;
+
+	test_prepare_deferred_handshake_server(&s_saddr);
+
+	/* Connect at TCP level and send some unexpected data. */
+	prepare_sock_tcp_v6(MY_IPV6_ADDR, ANY_PORT, &c_sock, &c_saddr);
+	test_connect(c_sock, (struct net_sockaddr *)&s_saddr, sizeof(s_saddr));
+	test_send(c_sock, TEST_STR_SMALL, sizeof(TEST_STR_SMALL), 0);
+
+	/* accept() succeeds, the failure is reported on the new socket. */
+	test_accept(s_sock, &new_sock, NULL, NULL);
+
+	fds[0].fd = new_sock;
+	fds[0].events = ZSOCK_POLLIN;
+	ret = zsock_poll(fds, 1, 1000);
+	zassert_equal(ret, 1, "poll() should've report event");
+	zassert_true(fds[0].revents & ZSOCK_POLLERR, "No POLLERR event");
+
+	zassert_ok(zsock_getsockopt(new_sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_ERROR, &optval, &optlen));
+	zassert_equal(optval, ECONNABORTED, "Unexpected error %d", optval);
+
+	ret = zsock_recv(new_sock, &rx_buf, sizeof(rx_buf), 0);
+	zassert_equal(ret, -1, "zsock_recv() did not report error");
+	zassert_equal(errno, ECONNABORTED, "Unexpected errno value: %d", errno);
+
+	test_sockets_close();
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
+ZTEST(net_socket_tls, test_deferred_handshake_recv_block)
+{
+	struct net_sockaddr_in6 s_saddr;
+	struct connect_data test_data;
+	uint8_t rx_buf;
+	int ret;
+
+	test_prepare_deferred_handshake_server(&s_saddr);
+	test_start_deferred_handshake_client(&test_data, &s_saddr);
+
+	test_accept(s_sock, &new_sock, NULL, NULL);
+
+	/* A blocking recv() completes the handshake, then returns the data. */
+	ret = zsock_recv(new_sock, &rx_buf, sizeof(rx_buf), 0);
+	zassert_equal(ret, 1, "zsock_recv() failed");
+
+	test_work_wait(&test_data.work);
+
+	test_sockets_close();
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
+static int deferred_recv_ret;
+static int deferred_recv_errno;
+
+static void deferred_recv_work_handler(struct k_work *work)
+{
+	uint8_t rx_buf;
+
+	ARG_UNUSED(work);
+
+	deferred_recv_ret = zsock_recv(new_sock, &rx_buf, sizeof(rx_buf), 0);
+	deferred_recv_errno = errno;
+}
+
+ZTEST(net_socket_tls, test_deferred_handshake_recv_block_unlocked)
+{
+	struct net_sockaddr_in6 s_saddr;
+	struct net_sockaddr_in6 c_saddr;
+	struct k_work_delayable recv_work;
+	struct zsock_pollfd fds[1];
+	uint32_t timestamp;
+	int ret;
+
+	test_prepare_deferred_handshake_server(&s_saddr);
+
+	/* A client that connects at TCP level and sends nothing. */
+	prepare_sock_tcp_v6(MY_IPV6_ADDR, ANY_PORT, &c_sock, &c_saddr);
+	test_connect(c_sock, (struct net_sockaddr *)&s_saddr, sizeof(s_saddr));
+	test_accept(s_sock, &new_sock, NULL, NULL);
+
+	/* A blocking recv() waits for the handshake in another thread. */
+	k_work_init_delayable(&recv_work, deferred_recv_work_handler);
+	test_work_reschedule(&recv_work, K_NO_WAIT);
+	k_msleep(20);
+
+	/* poll() on the same socket does not wait for that recv() to return. */
+	timestamp = k_uptime_get_32();
+	fds[0].fd = new_sock;
+	fds[0].events = ZSOCK_POLLIN;
+	ret = zsock_poll(fds, 1, 10);
+	zassert_equal(ret, 0, "poll() should've timed out");
+	zassert_true(k_uptime_get_32() - timestamp < CONFIG_NET_SOCKETS_TLS_CONNECT_TIMEOUT / 2,
+		     "poll() waited for the blocked recv()");
+
+	/* The recv() gives up at the handshake deadline. */
+	test_work_wait(&recv_work);
+	zassert_equal(deferred_recv_ret, -1, "zsock_recv() should've failed");
+	zassert_equal(deferred_recv_errno, ETIMEDOUT, "Unexpected errno value: %d",
+		      deferred_recv_errno);
 
 	test_sockets_close();
 	k_sleep(TCP_TEARDOWN_TIMEOUT);
@@ -2072,7 +2945,7 @@ static void test_dtls_server_multi_client_hs_in_poll(net_sa_family_t family)
 	/* Client 1 handshake */
 	test_data.sock = c_sock;
 	test_data.addr = &s_saddr;
-	k_work_init_delayable(&test_data.work, dtls_client_connect_send_work_handler);
+	k_work_init_delayable(&test_data.work, client_connect_send_work_handler);
 	test_work_reschedule(&test_data.work, K_NO_WAIT);
 
 	/* DTLS has no separate call like accept() to know when the handshake
@@ -2223,7 +3096,7 @@ static void test_dtls_server_multi_client_hs_in_recvfrom(net_sa_family_t family)
 	/* Client 1 handshake */
 	test_data.sock = c_sock;
 	test_data.addr = &s_saddr;
-	k_work_init_delayable(&test_data.work, dtls_client_connect_send_work_handler);
+	k_work_init_delayable(&test_data.work, client_connect_send_work_handler);
 	test_work_reschedule(&test_data.work, K_NO_WAIT);
 
 	/* Block in recv for the handshake to complete. */
@@ -2338,7 +3211,7 @@ static void test_dtls_server_multi_client_prepare_two_connections(
 	/* Client 1 handshake */
 	test_data.sock = c_sock;
 	test_data.addr = s_saddr;
-	k_work_init_delayable(&test_data.work, dtls_client_connect_send_work_handler);
+	k_work_init_delayable(&test_data.work, client_connect_send_work_handler);
 	test_work_reschedule(&test_data.work, K_NO_WAIT);
 
 	/* Block in recv for the handshake to complete. */
@@ -2492,7 +3365,7 @@ static void test_dtls_server_cid_matching_on_addr_change(net_sa_family_t family)
 	/* Client 1 handshake */
 	test_data.sock = c_sock;
 	test_data.addr = &s_saddr;
-	k_work_init_delayable(&test_data.work, dtls_client_connect_send_work_handler);
+	k_work_init_delayable(&test_data.work, client_connect_send_work_handler);
 	test_work_reschedule(&test_data.work, K_NO_WAIT);
 
 	/* Block in recv for the handshake to complete. */
@@ -2546,7 +3419,7 @@ static void test_dtls_server_cid_matching_on_addr_change(net_sa_family_t family)
 	/* Client 2 handshake */
 	test_data.sock = c_sock_2;
 	test_data.addr = &s_saddr;
-	k_work_init_delayable(&test_data.work, dtls_client_connect_send_work_handler);
+	k_work_init_delayable(&test_data.work, client_connect_send_work_handler);
 	test_work_reschedule(&test_data.work, K_NO_WAIT);
 
 	/* Block in recv for the handshake to complete. */
@@ -2752,6 +3625,16 @@ static void *tls_tests_setup(void)
 static void tls_tests_after(void *arg)
 {
 	ARG_UNUSED(arg);
+
+	if (stopper_started) {
+		(void)test_wait_stopper();
+		stopper_started = false;
+	}
+
+	if (reopened_sock >= 0) {
+		test_close(reopened_sock);
+		reopened_sock = -1;
+	}
 
 	test_sockets_close();
 }
