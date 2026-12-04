@@ -6,6 +6,11 @@ zephyr_sources_ifdef(
 )
 
 zephyr_sources_ifdef(
+  CONFIG_SHELL_BACKEND_LPUART
+  shell_lpuart.c
+)
+
+zephyr_sources_ifdef(
   CONFIG_SHELL_BACKEND_DUMMY
   shell_dummy.c
 )
