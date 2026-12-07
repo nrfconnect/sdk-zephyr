@@ -443,7 +443,7 @@ class CMake:
             logger.debug(f"Building {self.source_dir} using sysbuild")
             source_args = [
                 f'-S{canonical_zephyr_base}/share/sysbuild',
-                f'-DAPP_DIR={self.source_dir}'
+                f'-DAPP_DIR={pathlib.Path(self.source_dir).as_posix()}'
             ]
         else:
             source_args = [
