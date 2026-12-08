@@ -1,0 +1,38 @@
+# Copyright (c) 2026 Nordic Semiconductor ASA
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Memory reserved for the context of a VPR coprocessor while it hibernates.
+
+  No linker memory region is generated for this node, so neither the
+  application core nor the VPR coprocessor links anything into it.
+
+  Example:
+
+    reserved-memory {
+        vpr_hibernate_address: memory@20026a00 {
+            compatible = "nordic,vpr-hibernate-memory";
+            reg = <0x20026a00 0x200>;
+            vpr = <&cpuflpr_vpr>;
+        };
+    };
+
+compatible: "nordic,vpr-hibernate-memory"
+
+include: base.yaml
+
+properties:
+  reg:
+    required: true
+
+  vpr:
+    type: phandle
+    required: true
+    description: |
+      VPR coprocessor whose hibernation context is stored in this region.
+
+  changeable:
+    type: boolean
+    description: |
+      The SoC allows the address of this region to be changed.
+      If not set, the address is fixed by the hardware.
