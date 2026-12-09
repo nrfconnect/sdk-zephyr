@@ -195,6 +195,13 @@ ZTEST(rram, test_flatten_throughput)
 			      i, verify_buf[i], erase_val);
 	}
 
+	/* RRAM write time depends on the value being replaced. Put the
+	 * pattern back so that the reference write replaces the same data
+	 * as the flatten did.
+	 */
+	rc = flash_write(flash_dev, start, buf, flatten_size);
+	zassert_equal(rc, 0, "Pattern rewrite failed: %d", rc);
+
 	uint32_t cyc_write_start = k_cycle_get_32();
 
 	memset(buf, erase_val, flatten_size);

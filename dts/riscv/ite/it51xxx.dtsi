@@ -777,6 +777,15 @@
 			status = "disabled";
 		};
 
+		dac0: dac@f01a00 {
+			compatible = "ite,it51xxx-dac";
+			reg = <0x00f01a00 0x04>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			#io-channel-cells = <1>;
+			status = "disabled";
+		};
+
 		wuc1: wakeup-controller@f01b00 {
 			compatible = "ite,it51xxx-wuc";
 			reg = <0x00f01b00 1   /* WUEMR1 */
