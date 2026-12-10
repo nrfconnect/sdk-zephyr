@@ -109,6 +109,7 @@ struct virtnet_data {
 	struct net_if *iface;
 	const struct _virtio_net_config *virtio_devcfg;
 	uint8_t mac[6];
+	struct k_sem tx_sem; /* given while the device does not use txb */
 	struct _rx_cb_data rx_cb_data[CONFIG_ETH_VIRTIO_NET_RX_BUFFERS];
 	uint8_t txb[VIRTIO_NET_BUFLEN];
 	uint8_t rxb[CONFIG_ETH_VIRTIO_NET_RX_BUFFERS][VIRTIO_NET_BUFLEN];
@@ -133,14 +134,31 @@ static enum ethernet_hw_caps virtnet_get_capabilities(const struct device *dev _
 	       ETHERNET_LINK_2500BASE | ETHERNET_LINK_5000BASE;
 }
 
+static void virtnet_tx_cb(void *priv, uint32_t len)
+{
+	struct virtnet_data *data = priv;
+
+	ARG_UNUSED(len);
+
+	k_sem_give(&data->tx_sem);
+}
+
 static int virtnet_send(const struct device *dev, struct net_pkt *pkt)
 {
 	const struct virtnet_config *config = dev->config;
 	struct virtnet_data *data = dev->data;
 	size_t len = net_pkt_get_len(pkt);
 
+	if (len > NET_ETH_MAX_FRAME_SIZE) {
+		return -EMSGSIZE;
+	}
+
+	/* The device reads txb until it returns the previous frame */
+	k_sem_take(&data->tx_sem, K_FOREVER);
+
 	if (net_pkt_read(pkt, data->txb + sizeof(struct _virtio_net_hdr), len)) {
 		LOG_ERR("could not read contents of packet to be sent");
+		k_sem_give(&data->tx_sem);
 		return -EIO;
 	}
 
@@ -148,8 +166,9 @@ static int virtnet_send(const struct device *dev, struct net_pkt *pkt)
 	struct virtq_buf vqbuf[] = {
 		{.addr = data->txb, .len = sizeof(struct _virtio_net_hdr) + len}};
 
-	if (virtq_add_buffer_chain(vq, vqbuf, 1, 1, NULL, NULL, K_FOREVER)) {
+	if (virtq_add_buffer_chain(vq, vqbuf, 1, 1, virtnet_tx_cb, data, K_FOREVER)) {
 		LOG_ERR("could not send packet");
+		k_sem_give(&data->tx_sem);
 		return -EIO;
 	}
 	virtio_notify_virtqueue(config->vdev, VIRTQ_TX(1));
@@ -164,21 +183,32 @@ void virtnet_rx_cb(void *priv, uint32_t len)
 	const struct virtnet_config *config = data->dev->config;
 	struct virtq *vq = virtio_get_virtqueue(config->vdev, VIRTQ_RX(1));
 
-	len -= sizeof(struct _virtio_net_hdr);
-	struct net_pkt *pkt =
-		net_pkt_rx_alloc_with_buffer(data->iface, len, NET_AF_UNSPEC, 0, K_FOREVER);
-
-	if (pkt == NULL) {
-		LOG_ERR("received packet, but could not pass it to the operating system");
-	} else if (net_pkt_write(pkt, &(data->rxb[buf_no][sizeof(struct _virtio_net_hdr)]), len)) {
-		LOG_ERR("could not copy entire received packet");
-		net_pkt_unref(pkt);
-	} else if (net_recv_data(data->iface, pkt)) {
-		LOG_ERR("operating system failed to receive packet");
-		net_pkt_unref(pkt);
+	/*
+	 * used_len is controlled by the device. Reject lengths that would
+	 * underflow the header subtraction or read past rxb, but still requeue
+	 * the buffer below so the RX queue keeps working.
+	 */
+	if (len <= sizeof(struct _virtio_net_hdr) || len > VIRTIO_NET_BUFLEN) {
+		LOG_ERR("invalid RX used_len %u", len);
 	} else {
-		/* Packet received correctly, no error */
+		len -= sizeof(struct _virtio_net_hdr);
+		struct net_pkt *pkt =
+			net_pkt_rx_alloc_with_buffer(data->iface, len, NET_AF_UNSPEC, 0, K_FOREVER);
+
+		if (pkt == NULL) {
+			LOG_ERR("received packet, but could not pass it to the operating system");
+		} else if (net_pkt_write(pkt, &(data->rxb[buf_no][sizeof(struct _virtio_net_hdr)]),
+					 len)) {
+			LOG_ERR("could not copy entire received packet");
+			net_pkt_unref(pkt);
+		} else if (net_recv_data(data->iface, pkt)) {
+			LOG_ERR("operating system failed to receive packet");
+			net_pkt_unref(pkt);
+		} else {
+			/* Packet received correctly, no error */
+		}
 	}
+
 	struct virtq_buf vqbuf[] = {{.addr = &(data->rxb[buf_no]), .len = VIRTIO_NET_BUFLEN}};
 
 	virtq_add_buffer_chain(vq, vqbuf, 1, 0, virtnet_rx_cb, priv, K_FOREVER);
@@ -213,6 +243,8 @@ static int virtnet_dev_init(const struct device *dev)
 {
 	const struct virtnet_config *config = dev->config;
 	struct virtnet_data *data = dev->data;
+
+	k_sem_init(&data->tx_sem, 1, 1);
 
 	(void)net_eth_mac_load(&config->mcfg, data->mac);
 

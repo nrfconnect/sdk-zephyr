@@ -181,9 +181,10 @@ struct coap_client_tcp_internal_request {
 	uint8_t request_tag[COAP_TOKEN_MAX_LEN];
 	uint8_t send_buf[MAX_COAP_TCP_MSG_LEN];
 
-	/* TCP-specific timeout handling (no retransmission) */
-	int64_t tcp_t0;
-	uint32_t tcp_timeout_ms;
+	/* When the request times out for lack of a response (no retransmission) */
+	k_timepoint_t timeout;
+	/* End of the exchange lifetime, expired for a request that is not in use */
+	k_timepoint_t lifetime_end;
 
 	/* For blockwise transfers */
 	uint32_t last_payload_len;
@@ -297,9 +298,10 @@ int coap_client_tcp_csm_req(struct coap_client_tcp *client,
 void coap_client_tcp_cancel_requests(struct coap_client_tcp *client);
 
 /**
- * @brief Cancel and fully reset all requests when changing socket.
+ * @brief Cancel all requests and reset them, completed ones included.
  *
- * Use when tearing down a transport to ensure clean state for a new socket.
+ * The connection stays open, with the capabilities the server announced for
+ * it. @ref coap_client_tcp_close closes it.
  *
  * @param client Client instance.
  */
