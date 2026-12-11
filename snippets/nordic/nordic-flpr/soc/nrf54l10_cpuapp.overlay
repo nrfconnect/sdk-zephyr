@@ -29,7 +29,19 @@
 };
 
 &cpuapp_sram_app {
-	reg = <0x60 (DT_SIZE_K(123) - 0x60)>;
+	reg = <0x60 (DT_SIZE_K(123) - 0x60 - 0x200)>;
+};
+
+/ {
+	soc {
+		reserved-memory {
+			vpr_hibernate_address: memory@2001ea00 {
+				compatible = "nordic,vpr-hibernate-memory";
+				reg = <0x2001ea00 0x200>;
+				vpr = <&cpuflpr_vpr>;
+			};
+		};
+	};
 };
 
 &cpuapp_rram {

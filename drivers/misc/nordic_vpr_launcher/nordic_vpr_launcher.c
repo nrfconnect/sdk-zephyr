@@ -7,6 +7,7 @@
 
 #include <string.h>
 
+#include <zephyr/arch/cpu.h>
 #include <zephyr/cache.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/init.h>
@@ -44,7 +45,18 @@ struct nordic_vpr_launcher_config {
 #if DT_ANY_INST_HAS_PROP_STATUS_OKAY(pinctrl_0)
 	const struct pinctrl_dev_config *pcfg;
 #endif
+#if DT_HAS_COMPAT_STATUS_OKAY(nordic_vpr_hibernate_memory)
+	bool hibernate_addr_changeable;
+#endif
 };
+
+#define HIBERNATE_ADDR_CHANGEABLE_IF_VPR(node_id, vpr_node_id)                                     \
+	|| (DT_SAME_NODE(DT_PHANDLE(node_id, vpr), vpr_node_id) && DT_PROP(node_id, changeable))
+
+/* True if a nordic,vpr-hibernate-memory node refers to this VPR and is marked changeable. */
+#define HIBERNATE_ADDR_CHANGEABLE(inst)                                                            \
+	(0 DT_FOREACH_STATUS_OKAY_VARGS(nordic_vpr_hibernate_memory,                               \
+					HIBERNATE_ADDR_CHANGEABLE_IF_VPR, DT_DRV_INST(inst)))
 
 /* Determine if all code that will be copied is 8 byte aligned. If yes then optimized
  * copying can be used. Macro ends with && so it must be followed by an additional
@@ -115,6 +127,13 @@ static int nordic_vpr_launcher_init(const struct device *dev)
 	}
 #endif
 #endif
+
+#if DT_HAS_COMPAT_STATUS_OKAY(nordic_vpr_hibernate_memory)
+	if (config->hibernate_addr_changeable) {
+		arch_nop();
+	}
+#endif
+
 	LOG_DBG("Launching VPR (%p) from %p", config->vpr, (void *)config->exec_addr);
 	nrf_vpr_initpc_set(config->vpr, config->exec_addr);
 	nrf_vpr_cpurun_set(config->vpr, true);
@@ -156,6 +175,8 @@ static int nordic_vpr_launcher_init(const struct device *dev)
 			   (.ram_block_id = DT_INST_PROP_OR(inst, hibernation_ram_block, -1),))    \
 		IF_ENABLED(DT_INST_NODE_HAS_PROP(inst, pinctrl_0),                                 \
 			   (.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(inst),))                        \
+		IF_ENABLED(DT_HAS_COMPAT_STATUS_OKAY(nordic_vpr_hibernate_memory),                 \
+			   (.hibernate_addr_changeable = HIBERNATE_ADDR_CHANGEABLE(inst),))        \
 	};                                                                                         \
                                                                                                    \
 	DEVICE_DT_INST_DEFINE(inst, nordic_vpr_launcher_init, NULL, NULL, &config##inst,           \
