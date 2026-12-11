@@ -191,6 +191,191 @@ config SHELL_BACKEND_SERIAL_LOG_LEVEL
 
 endif # SHELL_BACKEND_SERIAL
 
+config SHELL_BACKEND_LPUART
+	bool "Low-power UART backend"
+	default n
+	depends on !SHELL_BACKEND_SERIAL
+	depends on $(dt_chosen_enabled,$(DT_CHOSEN_Z_SHELL_UART))
+	select SERIAL
+	select PM_DEVICE_RUNTIME
+	select UART_USE_RUNTIME_CONFIGURE
+	help
+	  Serial backend that suspends the UART after an idle period: RX is
+	  closed and the UART runtime-PM reference released, so the peripheral
+	  and its pins reach their low-power state. Writes, shell_lpuart_resume()
+	  and (optionally) an edge on the RX pin bring it back.
+
+if SHELL_BACKEND_LPUART
+
+config SHELL_LPUART_INIT_PRIORITY
+	int "Initialization priority"
+	default APPLICATION_INIT_PRIORITY
+	range 0 99
+	help
+	  Initialization priority for the backend. Must be larger than the
+	  initialization priority of the serial device.
+
+config SHELL_PROMPT_LPUART
+	string "Displayed prompt name"
+	default "lpuart:~$ "
+
+choice SHELL_LPUART_API
+	prompt "Mode"
+	default SHELL_LPUART_API_INTERRUPT_DRIVEN if SERIAL_SUPPORT_INTERRUPT
+	default SHELL_LPUART_API_ASYNC
+
+config SHELL_LPUART_API_INTERRUPT_DRIVEN
+	bool "Interrupt driven"
+	depends on SERIAL_SUPPORT_INTERRUPT
+	select UART_INTERRUPT_DRIVEN
+	select RING_BUFFER
+
+config SHELL_LPUART_API_ASYNC
+	bool "Asynchronous"
+	depends on SERIAL_SUPPORT_ASYNC
+	select UART_ASYNC_API
+	select UART_ASYNC_RX_HELPER
+
+endchoice
+
+config SHELL_LPUART_IDLE_SUSPEND
+	bool "Suspend the UART when the shell is idle"
+	default y
+	help
+	  Close RX and release the UART runtime-PM reference after
+	  SHELL_LPUART_IDLE_TIMEOUT_MS without traffic. Input typed while
+	  suspended is lost unless a write, shell_lpuart_resume() or the RX pin
+	  wake-up brings the shell back.
+
+config SHELL_LPUART_IDLE_TIMEOUT_MS
+	int "Idle timeout before suspending (ms)"
+	depends on SHELL_LPUART_IDLE_SUSPEND
+	default 2000
+	range 10 600000
+
+config SHELL_LPUART_TX_WAKEUP
+	bool "Wake the UART before writing"
+	depends on SHELL_LPUART_IDLE_SUSPEND
+	default y
+	help
+	  Without this, output produced while suspended is dropped by the
+	  powered-down UART.
+
+config SHELL_LPUART_FORCE_TX_BLOCKING
+	bool "Force blocking mode for TX"
+
+config SHELL_LPUART_WAKEUP_GPIO
+	bool "Wake the shell on an edge on the RX pin"
+	depends on SHELL_LPUART_IDLE_SUSPEND
+	depends on GPIO
+	help
+	  Arms an edge interrupt on the UART RX pin while suspended. Requires a
+	  wakeup-gpios property on the zephyr,shell-uart node. The host must
+	  send a wake-up byte (e.g. CR) and wait: bytes arriving while the UART
+	  is re-enabled are lost.
+
+config SHELL_LPUART_WAKE_DISCARD_BYTES
+	int "Bytes discarded after a GPIO wake-up"
+	depends on SHELL_LPUART_WAKEUP_GPIO
+	default 0
+	range 0 4
+
+config SHELL_LPUART_WAKE_SETTLE_US
+	int "Line settle time before RX is re-enabled after a GPIO wake-up (us)"
+	depends on SHELL_LPUART_WAKEUP_GPIO
+	default 500
+	range 0 20000
+	help
+	  Starting RX in the middle of a byte raises a framing error that the
+	  interrupt-driven driver does not recover from. Waiting for the line
+	  to go idle first trades input latency for that.
+
+config SHELL_LPUART_TX_RING_BUFFER_SIZE
+	int "TX ring buffer size"
+	depends on SHELL_LPUART_API_INTERRUPT_DRIVEN
+	default 8
+
+config SHELL_LPUART_RX_RING_BUFFER_SIZE
+	int "RX ring buffer size"
+	depends on SHELL_LPUART_API_INTERRUPT_DRIVEN
+	default 64
+
+config SHELL_LPUART_ASYNC_RX_BUFFER_COUNT
+	int "Number of RX buffers"
+	depends on SHELL_LPUART_API_ASYNC
+	default 4
+	range 2 64
+
+config SHELL_LPUART_ASYNC_RX_BUFFER_SIZE
+	int "Size of one RX buffer"
+	depends on SHELL_LPUART_API_ASYNC
+	default 16
+
+config SHELL_LPUART_ASYNC_RX_TIMEOUT
+	int "RX inactivity timeout (us)"
+	depends on SHELL_LPUART_API_ASYNC
+	default 10000
+	range 1000 1000000
+
+config SHELL_LPUART_TX_TIMEOUT_MS
+	int "TX completion timeout (ms)"
+	depends on SHELL_LPUART_API_ASYNC
+	default 1000
+	range 10 60000
+	help
+	  Diagnostic bound for UART_TX_DONE. After the timeout the write still
+	  waits for completion: the driver owns the caller buffer until then.
+
+module = SHELL_LPUART
+default-timeout = 100
+source "subsys/shell/Kconfig.template.shell_log_queue_timeout"
+
+default-size = 512
+source "subsys/shell/Kconfig.template.shell_log_queue_size"
+
+config SHELL_LPUART_LOG_BACKEND
+	bool "Register the shell as a log backend"
+	default n
+	help
+	  Route log messages through the shell UART. Every message counts as
+	  shell activity, so the idle suspend never triggers; leave this off when
+	  the backend is used for low power.
+
+choice SHELL_LPUART_LOG_LEVEL_CHOICE
+	prompt "Initial log level limit"
+	default SHELL_LPUART_LOG_LEVEL_NONE
+
+config SHELL_LPUART_LOG_LEVEL_NONE
+	bool "None"
+
+config SHELL_LPUART_LOG_LEVEL_DEFAULT
+	bool "System limit (LOG_MAX_LEVEL)"
+
+config SHELL_LPUART_LOG_LEVEL_DBG
+	bool "Debug"
+
+config SHELL_LPUART_LOG_LEVEL_INF
+	bool "Info"
+
+config SHELL_LPUART_LOG_LEVEL_WRN
+	bool "Warning"
+
+config SHELL_LPUART_LOG_LEVEL_ERR
+	bool "Error"
+
+endchoice
+
+config SHELL_LPUART_LOG_LEVEL
+	int
+	default 0 if SHELL_LPUART_LOG_LEVEL_NONE
+	default 1 if SHELL_LPUART_LOG_LEVEL_ERR
+	default 2 if SHELL_LPUART_LOG_LEVEL_WRN
+	default 3 if SHELL_LPUART_LOG_LEVEL_INF
+	default 4 if SHELL_LPUART_LOG_LEVEL_DBG
+	default 5 if SHELL_LPUART_LOG_LEVEL_DEFAULT
+
+endif # SHELL_BACKEND_LPUART
+
 config SHELL_BACKEND_RTT
 	bool "RTT backend"
 	select CONSOLE
