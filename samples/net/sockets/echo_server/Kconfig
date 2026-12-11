@@ -48,5 +48,8 @@ source "samples/subsys/usb/common/Kconfig.sample_usbd"
 
 endif
 
+configdefault NET_SOCKETS_TLS_MAX_CONTEXTS
+	default 32 if SHELL_BACKEND_WEBSOCKET
+
 source "samples/net/common/Kconfig"
 source "Kconfig.zephyr"
