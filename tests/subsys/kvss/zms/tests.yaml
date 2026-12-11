@@ -11,6 +11,34 @@ tests:
     extra_configs:
       - CONFIG_FLASH_SIMULATOR_EXPLICIT_ERASE=n
     platform_allow: qemu_x86
+  keyvalstorage.zms.sim.no_erase.id_64bit:
+    extra_configs:
+      - CONFIG_FLASH_SIMULATOR_EXPLICIT_ERASE=n
+      - CONFIG_ZMS_ID_64BIT=y
+    platform_allow: qemu_x86
+  keyvalstorage.zms.sim.no_erase.id_64bit_cache:
+    extra_configs:
+      - CONFIG_FLASH_SIMULATOR_EXPLICIT_ERASE=n
+      - CONFIG_ZMS_ID_64BIT=y
+      - CONFIG_ZMS_LOOKUP_CACHE=y
+      - CONFIG_ZMS_LOOKUP_CACHE_SIZE=64
+    platform_allow: qemu_x86
+  keyvalstorage.zms.sim.no_erase.no_double_write:
+    extra_configs:
+      - CONFIG_FLASH_SIMULATOR_EXPLICIT_ERASE=n
+      - CONFIG_ZMS_NO_DOUBLE_WRITE=y
+    platform_allow: qemu_x86
+  keyvalstorage.zms.sim.wipe_stale:
+    extra_configs:
+      - CONFIG_FLASH_SIMULATOR_EXPLICIT_ERASE=n
+      - CONFIG_TEST_ZMS_WIPE_STALE=y
+    platform_allow: qemu_x86
+  keyvalstorage.zms.sim.wipe_stale.id_64bit:
+    extra_configs:
+      - CONFIG_FLASH_SIMULATOR_EXPLICIT_ERASE=n
+      - CONFIG_TEST_ZMS_WIPE_STALE=y
+      - CONFIG_ZMS_ID_64BIT=y
+    platform_allow: qemu_x86
   keyvalstorage.zms.sim.corrupt_close:
     extra_configs:
       - CONFIG_FLASH_SIMULATOR_EXPLICIT_ERASE=y

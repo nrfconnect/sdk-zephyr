@@ -49,6 +49,25 @@ enum zms_mount_flags {
 	 * header), mount fails instead of creating a new ZMS header.
 	 */
 	ZMS_MOUNT_FLAG_NO_FORMAT = BIT(0),
+
+	/**
+	 * Leave no older value of an entry in the flash.
+	 *
+	 * A write or a delete reads the new entry back and then overwrites the data
+	 * of the entry it replaces with the erase value. The replaced allocation table
+	 * entry stays valid, so a read that skips the newer entries returns the
+	 * overwritten data rather than an older value. Data held inside the
+	 * allocation table entry is overwritten with it. Garbage collection fills a
+	 * reclaimed sector with the erase value, and mount wipes every replaced entry
+	 * that a power loss or a failed wipe left. @ref zms_read_hist then returns
+	 * no older data.
+	 *
+	 * Only for a device without explicit erase, which needs
+	 * @kconfig{CONFIG_FLASH_HAS_NO_EXPLICIT_ERASE}; mount fails with -EINVAL on
+	 * any other. Set the flag on every mount: a mount without it leaves older
+	 * values in place.
+	 */
+	ZMS_MOUNT_FLAG_WIPE_STALE = BIT(1),
 };
 
 /**

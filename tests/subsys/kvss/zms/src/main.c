@@ -23,6 +23,8 @@
 #define TEST_ZMS_AREA_DEV    DEVICE_DT_GET(DT_MTD_FROM_PARTITION(DT_NODELABEL(TEST_ZMS_AREA)))
 #define TEST_DATA_ID         1
 #define TEST_SECTOR_COUNT    5U
+#define TEST_MOUNT_FLAGS                                                                         \
+	(IS_ENABLED(CONFIG_TEST_ZMS_WIPE_STALE) ? ZMS_MOUNT_FLAG_WIPE_STALE : 0U)
 
 /* Free space tests walk a whole sector entry by entry, too slow on large
  * sectors.
@@ -64,6 +66,7 @@ static void *setup(void)
 	fixture.fs.sector_size = info.size;
 	fixture.fs.sector_count = TEST_SECTOR_COUNT;
 	fixture.fs.flash_device = flash_area_get_device(fa);
+	fixture.fs.mount_flags = TEST_MOUNT_FLAGS;
 
 	return &fixture;
 }
@@ -100,7 +103,7 @@ static void after(void *data)
 	}
 
 	fixture->fs.sector_count = TEST_SECTOR_COUNT;
-	fixture->fs.mount_flags = 0;
+	fixture->fs.mount_flags = TEST_MOUNT_FLAGS;
 }
 
 ZTEST_SUITE(zms, NULL, setup, before, after, NULL);
@@ -379,6 +382,13 @@ ZTEST_F(zms, test_zms_corrupted_write)
 	char pattern_2[] = {0x03, 0xAA, 0x85, 0x6F};
 	uint32_t *flash_write_stat;
 	uint32_t *flash_max_write_calls;
+
+	if (IS_ENABLED(CONFIG_TEST_ZMS_WIPE_STALE)) {
+		/* The simulated power loss is placed by counting write calls, and
+		 * the wipe adds some.
+		 */
+		ztest_test_skip();
+	}
 
 	err = zms_mount(&fixture->fs);
 	zassert_true(err == 0, "zms_mount call failure: %d", err);
@@ -768,6 +778,13 @@ ZTEST_F(zms, test_zms_corrupted_sector_close_operation)
 	uint32_t *flash_max_len;
 	const uint16_t max_id = 10;
 	uint16_t max_writes;
+
+	if (IS_ENABLED(CONFIG_TEST_ZMS_WIPE_STALE)) {
+		/* The simulated power loss is placed by counting write calls, and
+		 * the wipe adds some.
+		 */
+		ztest_test_skip();
+	}
 
 	/* Get the address of simulator parameters. */
 	stats_walk(fixture->sim_thresholds, flash_sim_max_write_calls_find, &flash_max_write_calls);
@@ -2953,3 +2970,379 @@ ZTEST_F(zms, test_zms_iter_next_all_data_in_ate)
 	zassert_true(saw_data, "did not encounter the live in-ATE entry");
 	zassert_true(saw_delete, "did not encounter the delete marker");
 }
+#ifdef CONFIG_TEST_ZMS_SIMULATOR
+static bool has_explicit_erase(const struct zms_fs *fs)
+{
+	return flash_params_get_erase_cap(flash_get_parameters(fs->flash_device)) &
+	       FLASH_ERASE_C_EXPLICIT;
+}
+
+/* Count the places in the file system's flash that hold @pattern. */
+static int count_in_flash(const struct zms_fs *fs, const void *pattern, size_t len)
+{
+	static uint8_t area[PARTITION_SIZE(TEST_ZMS_AREA)];
+	const size_t area_len = fs->sector_size * fs->sector_count;
+	int count = 0;
+	int err;
+
+	zassert_true(area_len <= sizeof(area), "file system larger than the partition");
+	err = flash_read(fs->flash_device, fs->offset, area, area_len);
+	zassert_equal(err, 0, "flash_read failed: %d", err);
+
+	for (size_t i = 0; i + len <= area_len; i++) {
+		if (memcmp(&area[i], pattern, len) == 0) {
+			count++;
+		}
+	}
+	return count;
+}
+
+static void mount_wipe_stale(struct zms_fixture *fixture)
+{
+	int err;
+
+	if (has_explicit_erase(&fixture->fs)) {
+		ztest_test_skip();
+	}
+
+	fixture->fs.mount_flags = ZMS_MOUNT_FLAG_WIPE_STALE;
+	err = zms_mount(&fixture->fs);
+	zassert_equal(err, 0, "zms_mount call failure: %d", err);
+}
+
+ZTEST_F(zms, test_zms_wipe_stale_needs_no_explicit_erase)
+{
+	int err;
+
+	if (!has_explicit_erase(&fixture->fs)) {
+		ztest_test_skip();
+	}
+
+	fixture->fs.mount_flags = ZMS_MOUNT_FLAG_WIPE_STALE;
+	err = zms_mount(&fixture->fs);
+	zassert_equal(err, -EINVAL, "zms_mount should refuse the flag: %d", err);
+}
+
+ZTEST_F(zms, test_zms_wipe_stale_write)
+{
+	ssize_t len;
+	uint8_t old_value[32];
+	uint8_t new_value[32];
+	uint8_t rd_buf[32];
+	uint8_t wiped[32];
+
+	erase_test_partition();
+	mount_wipe_stale(fixture);
+
+	memset(old_value, 0xA5, sizeof(old_value));
+	memset(new_value, 0x5A, sizeof(new_value));
+	memset(wiped, fixture->fs.flash_parameters->erase_value, sizeof(wiped));
+
+	len = zms_write(&fixture->fs, TEST_DATA_ID, old_value, sizeof(old_value));
+	zassert_equal(len, sizeof(old_value), "zms_write failed: %zd", len);
+	zassert_equal(count_in_flash(&fixture->fs, old_value, sizeof(old_value)), 1);
+
+	len = zms_write(&fixture->fs, TEST_DATA_ID, new_value, sizeof(new_value));
+	zassert_equal(len, sizeof(new_value), "zms_write failed: %zd", len);
+	zassert_equal(count_in_flash(&fixture->fs, old_value, sizeof(old_value)), 0,
+		      "the replaced value is still in flash");
+	zassert_equal(count_in_flash(&fixture->fs, new_value, sizeof(new_value)), 1);
+
+	len = zms_read(&fixture->fs, TEST_DATA_ID, rd_buf, sizeof(rd_buf));
+	zassert_equal(len, sizeof(rd_buf), "zms_read failed: %zd", len);
+	zassert_mem_equal(rd_buf, new_value, sizeof(rd_buf));
+
+	/* The replaced entry stays valid and reads as wiped data. */
+	len = zms_read_hist(&fixture->fs, TEST_DATA_ID, rd_buf, sizeof(rd_buf), 1);
+	zassert_equal(len, sizeof(rd_buf), "zms_read_hist failed: %zd", len);
+	zassert_mem_equal(rd_buf, wiped, sizeof(rd_buf));
+}
+
+ZTEST_F(zms, test_zms_wipe_stale_delete)
+{
+	ssize_t len;
+	int err;
+	uint8_t value[32];
+	uint8_t rd_buf[32];
+
+	erase_test_partition();
+	mount_wipe_stale(fixture);
+
+	memset(value, 0xA5, sizeof(value));
+
+	len = zms_write(&fixture->fs, TEST_DATA_ID, value, sizeof(value));
+	zassert_equal(len, sizeof(value), "zms_write failed: %zd", len);
+
+	err = zms_delete(&fixture->fs, TEST_DATA_ID);
+	zassert_equal(err, 0, "zms_delete failed: %d", err);
+	zassert_equal(count_in_flash(&fixture->fs, value, sizeof(value)), 0,
+		      "the deleted value is still in flash");
+
+	len = zms_read(&fixture->fs, TEST_DATA_ID, rd_buf, sizeof(rd_buf));
+	zassert_equal(len, -ENOENT, "zms_read should find no entry: %zd", len);
+}
+
+ZTEST_F(zms, test_zms_wipe_stale_data_in_ate)
+{
+	ssize_t len;
+	uint8_t old_value[ZMS_DATA_IN_ATE_SIZE];
+	uint8_t new_value[ZMS_DATA_IN_ATE_SIZE];
+	uint8_t rd_buf[ZMS_DATA_IN_ATE_SIZE];
+
+	erase_test_partition();
+	mount_wipe_stale(fixture);
+
+	memset(old_value, 0xA5, sizeof(old_value));
+	memset(new_value, 0x5A, sizeof(new_value));
+
+	len = zms_write(&fixture->fs, TEST_DATA_ID, old_value, sizeof(old_value));
+	zassert_equal(len, sizeof(old_value), "zms_write failed: %zd", len);
+	len = zms_write(&fixture->fs, TEST_DATA_ID, new_value, sizeof(new_value));
+	zassert_equal(len, sizeof(new_value), "zms_write failed: %zd", len);
+
+	/* Data held in the ATE goes with the ATE. */
+	len = zms_read_hist(&fixture->fs, TEST_DATA_ID, rd_buf, sizeof(rd_buf), 1);
+	zassert_equal(len, -ENOENT, "zms_read_hist should find no older entry: %zd", len);
+
+	len = zms_read(&fixture->fs, TEST_DATA_ID, rd_buf, sizeof(rd_buf));
+	zassert_equal(len, sizeof(rd_buf), "zms_read failed: %zd", len);
+	zassert_mem_equal(rd_buf, new_value, sizeof(rd_buf));
+}
+
+ZTEST_F(zms, test_zms_wipe_stale_gc)
+{
+	ssize_t len;
+	uint8_t buf[32];
+	const uint8_t id_count = 3;
+	uint16_t write_count;
+
+	fixture->fs.sector_count = 2;
+	erase_test_partition();
+	mount_wipe_stale(fixture);
+
+	/* Enough writes to run garbage collection several times. Each write
+	 * stores its own value.
+	 */
+	write_count = 4 * get_max_writes_to_trigger_gc(&fixture->fs, sizeof(buf));
+	zassert_true(write_count < 0xFF, "values would repeat or match the erase value");
+
+	for (uint16_t i = 0; i < write_count; i++) {
+		memset(buf, i + 1, sizeof(buf));
+		len = zms_write(&fixture->fs, i % id_count, buf, sizeof(buf));
+		zassert_equal(len, sizeof(buf), "zms_write failed: %zd", len);
+	}
+
+	for (uint16_t i = 0; i < write_count; i++) {
+		const bool is_current = (i + id_count) >= write_count;
+
+		memset(buf, i + 1, sizeof(buf));
+		zassert_equal(count_in_flash(&fixture->fs, buf, sizeof(buf)), is_current ? 1 : 0,
+			      "value of write %u found %s", i,
+			      is_current ? "other than once" : "after it was replaced");
+	}
+}
+
+ZTEST_F(zms, test_zms_wipe_stale_power_loss)
+{
+	ssize_t len;
+	uint8_t old_value[32];
+	uint8_t new_value[32];
+	uint8_t rd_buf[32];
+	uint32_t entry_write_calls;
+	uint32_t *flash_write_stat;
+	uint32_t *flash_max_write_calls;
+
+	erase_test_partition();
+	mount_wipe_stale(fixture);
+
+	stats_walk(fixture->sim_thresholds, flash_sim_max_write_calls_find, &flash_max_write_calls);
+	stats_walk(fixture->sim_stats, flash_sim_write_calls_find, &flash_write_stat);
+
+	memset(old_value, 0xA5, sizeof(old_value));
+	memset(new_value, 0x5A, sizeof(new_value));
+
+	/* The write calls an entry takes when it replaces nothing. */
+	*flash_write_stat = 0;
+	len = zms_write(&fixture->fs, TEST_DATA_ID, old_value, sizeof(old_value));
+	zassert_equal(len, sizeof(old_value), "zms_write failed: %zd", len);
+	entry_write_calls = *flash_write_stat;
+
+	/* Lose every write after the new entry, which is the wipe. */
+	*flash_write_stat = 0;
+	*flash_max_write_calls = entry_write_calls + 1;
+	len = zms_write(&fixture->fs, TEST_DATA_ID, new_value, sizeof(new_value));
+	zassert_equal(len, sizeof(new_value), "zms_write failed: %zd", len);
+	*flash_max_write_calls = 0;
+	zassert_equal(count_in_flash(&fixture->fs, old_value, sizeof(old_value)), 1,
+		      "the wipe was not cut short");
+
+	/* The mount completes the wipe. */
+	memset(&fixture->fs, 0, sizeof(fixture->fs));
+	(void)setup();
+	mount_wipe_stale(fixture);
+
+	zassert_equal(count_in_flash(&fixture->fs, old_value, sizeof(old_value)), 0,
+		      "the mount did not wipe the replaced value");
+	len = zms_read(&fixture->fs, TEST_DATA_ID, rd_buf, sizeof(rd_buf));
+	zassert_equal(len, sizeof(rd_buf), "zms_read failed: %zd", len);
+	zassert_mem_equal(rd_buf, new_value, sizeof(rd_buf));
+}
+
+/* A wipe that fails without a power loss leaves the replaced entry behind later
+ * entries for the same ID and for other IDs. The next mount wipes it.
+ */
+ZTEST_F(zms, test_zms_wipe_stale_failed_wipe)
+{
+	ssize_t len;
+	uint8_t first_value[32];
+	uint8_t second_value[32];
+	uint8_t third_value[32];
+	uint8_t other_value[32];
+	uint8_t rd_buf[32];
+	uint32_t entry_write_calls;
+	uint32_t *flash_write_stat;
+	uint32_t *flash_max_write_calls;
+
+	erase_test_partition();
+	mount_wipe_stale(fixture);
+
+	stats_walk(fixture->sim_thresholds, flash_sim_max_write_calls_find, &flash_max_write_calls);
+	stats_walk(fixture->sim_stats, flash_sim_write_calls_find, &flash_write_stat);
+
+	memset(first_value, 0xA5, sizeof(first_value));
+	memset(second_value, 0x5A, sizeof(second_value));
+	memset(third_value, 0x3C, sizeof(third_value));
+	memset(other_value, 0xC3, sizeof(other_value));
+
+	/* The write calls an entry takes when it replaces nothing. */
+	*flash_write_stat = 0;
+	len = zms_write(&fixture->fs, TEST_DATA_ID, first_value, sizeof(first_value));
+	zassert_equal(len, sizeof(first_value), "zms_write failed: %zd", len);
+	entry_write_calls = *flash_write_stat;
+
+	/* Lose the wipe of the first value, then keep writing. */
+	*flash_write_stat = 0;
+	*flash_max_write_calls = entry_write_calls + 1;
+	len = zms_write(&fixture->fs, TEST_DATA_ID, second_value, sizeof(second_value));
+	zassert_equal(len, sizeof(second_value), "zms_write failed: %zd", len);
+	*flash_max_write_calls = 0;
+
+	len = zms_write(&fixture->fs, TEST_DATA_ID, third_value, sizeof(third_value));
+	zassert_equal(len, sizeof(third_value), "zms_write failed: %zd", len);
+	len = zms_write(&fixture->fs, TEST_DATA_ID + 1, other_value, sizeof(other_value));
+	zassert_equal(len, sizeof(other_value), "zms_write failed: %zd", len);
+	zassert_equal(count_in_flash(&fixture->fs, first_value, sizeof(first_value)), 1,
+		      "the wipe of the first value did not fail");
+	zassert_equal(count_in_flash(&fixture->fs, second_value, sizeof(second_value)), 0,
+		      "the second value was not wiped");
+
+	memset(&fixture->fs, 0, sizeof(fixture->fs));
+	(void)setup();
+	mount_wipe_stale(fixture);
+
+	zassert_equal(count_in_flash(&fixture->fs, first_value, sizeof(first_value)), 0,
+		      "the mount did not wipe the first value");
+	len = zms_read(&fixture->fs, TEST_DATA_ID, rd_buf, sizeof(rd_buf));
+	zassert_equal(len, sizeof(rd_buf), "zms_read failed: %zd", len);
+	zassert_mem_equal(rd_buf, third_value, sizeof(rd_buf));
+	len = zms_read(&fixture->fs, TEST_DATA_ID + 1, rd_buf, sizeof(rd_buf));
+	zassert_equal(len, sizeof(rd_buf), "zms_read failed: %zd", len);
+	zassert_mem_equal(rd_buf, other_value, sizeof(rd_buf));
+}
+
+/* Cut the power at every write call of a write that runs garbage collection, and
+ * check after each remount that every ID reads a value it was written with and
+ * that no replaced value is left in flash.
+ */
+ZTEST_F(zms, test_zms_wipe_stale_power_loss_sweep)
+{
+	static uint8_t snapshot[PARTITION_SIZE(TEST_ZMS_AREA)];
+	ssize_t len;
+	int err;
+	uint8_t buf[32];
+	uint8_t rd_buf[32];
+	const uint8_t id_count = 3;
+	uint16_t write_count;
+	uint32_t gc_write_calls;
+	uint32_t *flash_write_stat;
+	uint32_t *flash_max_write_calls;
+	size_t area_len;
+
+	fixture->fs.sector_count = 2;
+	erase_test_partition();
+	mount_wipe_stale(fixture);
+	area_len = fixture->fs.sector_size * fixture->fs.sector_count;
+	zassert_true(area_len <= sizeof(snapshot), "file system larger than the partition");
+
+	stats_walk(fixture->sim_thresholds, flash_sim_max_write_calls_find, &flash_max_write_calls);
+	stats_walk(fixture->sim_stats, flash_sim_write_calls_find, &flash_write_stat);
+
+	/* Fill the open sector so that the next write runs garbage collection. */
+	write_count = get_max_writes_to_trigger_gc(&fixture->fs, sizeof(buf)) - 1;
+	for (uint16_t i = 0; i < write_count; i++) {
+		memset(buf, i + 1, sizeof(buf));
+		len = zms_write(&fixture->fs, i % id_count, buf, sizeof(buf));
+		zassert_equal(len, sizeof(buf), "zms_write failed: %zd", len);
+	}
+	err = flash_read(fixture->fs.flash_device, fixture->fs.offset, snapshot, area_len);
+	zassert_equal(err, 0, "flash_read failed: %d", err);
+
+	/* The write calls of the write that runs garbage collection. */
+	memset(buf, write_count + 1, sizeof(buf));
+	*flash_write_stat = 0;
+	len = zms_write(&fixture->fs, write_count % id_count, buf, sizeof(buf));
+	zassert_equal(len, sizeof(buf), "zms_write failed: %zd", len);
+	gc_write_calls = *flash_write_stat;
+	TC_PRINT("cutting at each of %u write calls\n", gc_write_calls);
+
+	for (uint32_t cut = 1; cut <= gc_write_calls; cut++) {
+		err = flash_write(fixture->fs.flash_device, fixture->fs.offset, snapshot, area_len);
+		zassert_equal(err, 0, "flash_write failed: %d", err);
+		memset(&fixture->fs, 0, sizeof(fixture->fs));
+		(void)setup();
+		fixture->fs.sector_count = 2;
+		mount_wipe_stale(fixture);
+
+		/* Write calls from this one on are lost. */
+		*flash_write_stat = 0;
+		*flash_max_write_calls = cut;
+		memset(buf, write_count + 1, sizeof(buf));
+		(void)zms_write(&fixture->fs, write_count % id_count, buf, sizeof(buf));
+		*flash_max_write_calls = 0;
+
+		memset(&fixture->fs, 0, sizeof(fixture->fs));
+		(void)setup();
+		fixture->fs.sector_count = 2;
+		mount_wipe_stale(fixture);
+
+		for (uint8_t id = 0; id < id_count; id++) {
+			const bool is_cut_id = (id == (write_count % id_count));
+			uint16_t last_write = write_count - 1;
+			uint8_t value;
+
+			while ((last_write % id_count) != id) {
+				last_write--;
+			}
+
+			len = zms_read(&fixture->fs, id, rd_buf, sizeof(rd_buf));
+			zassert_equal(len, sizeof(rd_buf), "cut %u: zms_read(%u) failed: %zd", cut,
+				      id, len);
+			value = rd_buf[0];
+			/* The cut write can have reached its entry or not. */
+			zassert_true((value == last_write + 1) ||
+					     (is_cut_id && (value == write_count + 1)),
+				     "cut %u: ID %u reads %u", cut, id, value);
+			memset(buf, value, sizeof(buf));
+			zassert_mem_equal(rd_buf, buf, sizeof(rd_buf), "cut %u: ID %u torn", cut,
+					  id);
+
+			for (uint16_t i = id; i < value - 1; i += id_count) {
+				memset(buf, i + 1, sizeof(buf));
+				zassert_equal(count_in_flash(&fixture->fs, buf, sizeof(buf)), 0,
+					      "cut %u: replaced value %u of ID %u in flash", cut,
+					      i + 1, id);
+			}
+		}
+	}
+}
+#endif /* CONFIG_TEST_ZMS_SIMULATOR */
