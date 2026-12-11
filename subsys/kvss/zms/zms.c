@@ -467,7 +467,37 @@ static int zms_flash_block_move(struct zms_fs *fs, uint64_t addr, size_t len)
 	return 0;
 }
 
+/* overwrite len bytes at addr, a multiple of the write block size, with the
+ * erase value
+ */
+static int zms_flash_wipe(struct zms_fs *fs, uint64_t addr, size_t len)
+{
+	int rc;
+	size_t bytes_to_write;
+	size_t block_size;
+	uint8_t buf[ZMS_BLOCK_SIZE];
+
+	block_size = zms_round_down_write_block_size(fs, ZMS_BLOCK_SIZE);
+	(void)memset(buf, fs->flash_parameters->erase_value, block_size);
+
+	while (len) {
+		bytes_to_write = MIN(block_size, len);
+		rc = zms_flash_al_wrt(fs, addr, buf, bytes_to_write);
+		if (rc) {
+			return rc;
+		}
+		len -= bytes_to_write;
+		addr += bytes_to_write;
+	}
+	return 0;
+}
+
 /* erase a sector and verify erase was OK.
+ * Without ZMS_MOUNT_FLAG_WIPE_STALE, a device that has no erase capability
+ * keeps the sector contents: the new empty ATE's cycle counter invalidates them.
+ * With the flag, the sector is filled with the erase value instead, which
+ * flash_flatten() writes from the start of the sector, so the header ATEs at its
+ * end are the last to go.
  * return 0 if OK, errorcode on error.
  */
 static int zms_flash_erase_sector(struct zms_fs *fs, uint64_t addr)
@@ -477,7 +507,7 @@ static int zms_flash_erase_sector(struct zms_fs *fs, uint64_t addr)
 	bool ebw_required =
 		flash_params_get_erase_cap(fs->flash_parameters) & FLASH_ERASE_C_EXPLICIT;
 
-	if (!ebw_required) {
+	if (!ebw_required && !(fs->mount_flags & ZMS_MOUNT_FLAG_WIPE_STALE)) {
 		/* Do nothing for devices that do not have erase capability */
 		return 0;
 	}
@@ -491,7 +521,11 @@ static int zms_flash_erase_sector(struct zms_fs *fs, uint64_t addr)
 #ifdef CONFIG_ZMS_LOOKUP_CACHE
 	zms_lookup_cache_invalidate(fs, SECTOR_NUM(addr));
 #endif
-	rc = flash_erase(fs->flash_device, offset, fs->sector_size);
+	if (ebw_required) {
+		rc = flash_erase(fs->flash_device, offset, fs->sector_size);
+	} else {
+		rc = flash_flatten(fs->flash_device, offset, fs->sector_size);
+	}
 
 	if (rc) {
 		return rc;
@@ -1166,6 +1200,144 @@ static int zms_find_ate_with_id(struct zms_fs *fs, zms_id_t id, uint64_t start_a
 	return prev_found;
 }
 
+/* With ZMS_MOUNT_FLAG_WIPE_STALE: wipe the entry for id that the entry at
+ * ate_addr replaced. Its data is overwritten and its ATE stays valid, so a read
+ * that skips the newer entries stops at it and gets no older value. Data held
+ * inside the ATE is wiped with the ATE. Earlier entries for id are wiped as the
+ * replaced entries of their own successors.
+ * return 0 if OK or nothing to wipe, errorcode on error.
+ */
+static int zms_wipe_replaced_entry(struct zms_fs *fs, zms_id_t id, uint64_t ate_addr)
+{
+	int rc;
+	uint64_t wlk_addr = ate_addr;
+	uint64_t prev_addr;
+	uint64_t wipe_addr;
+	size_t wipe_len;
+	struct zms_ate ate;
+
+	/* step over the entry at ate_addr itself */
+	rc = zms_prev_ate(fs, &wlk_addr, &ate);
+	if (rc) {
+		return rc;
+	}
+	if (wlk_addr == fs->ate_wra) {
+		/* the walk wrapped: no older entry exists */
+		return 0;
+	}
+
+	rc = zms_find_ate_with_id(fs, id, wlk_addr, fs->ate_wra, &ate, &prev_addr);
+	if (rc <= 0) {
+		return rc;
+	}
+
+	if (ate.len == 0U) {
+		/* a delete ATE holds no data */
+		return 0;
+	}
+
+	if (ate.len <= ZMS_DATA_IN_ATE_SIZE) {
+		wipe_addr = prev_addr;
+		wipe_len = fs->ate_size;
+	} else {
+		wipe_addr = (prev_addr & ADDR_SECT_MASK) + ate.offset;
+		wipe_len = zms_al_size(fs, ate.len);
+	}
+
+	rc = zms_flash_cmp_const(fs, wipe_addr, fs->flash_parameters->erase_value, wipe_len);
+	if (rc <= 0) {
+		/* already wiped, or a read error */
+		return rc;
+	}
+
+	return zms_flash_wipe(fs, wipe_addr, wipe_len);
+}
+
+/* With ZMS_MOUNT_FLAG_WIPE_STALE: after a write of len bytes of data for id,
+ * read the new entry back and wipe the entry it replaced. A new entry that does
+ * not read back leaves the replaced one intact, because it may still be the
+ * current value.
+ * return 0 if OK, errorcode on error.
+ */
+static int zms_wipe_after_write(struct zms_fs *fs, zms_id_t id, const void *data, size_t len)
+{
+	int rc;
+	uint64_t ate_addr = fs->ate_wra + fs->ate_size;
+	struct zms_ate ate;
+
+	rc = zms_flash_ate_rd(fs, ate_addr, &ate);
+	if (rc) {
+		return rc;
+	}
+	if (!zms_ate_valid(fs, &ate) || (ate.id != id) || (ate.len != len)) {
+		return -EIO;
+	}
+
+	if (len > ZMS_DATA_IN_ATE_SIZE) {
+		rc = zms_flash_block_cmp(fs, (ate_addr & ADDR_SECT_MASK) + ate.offset, data, len);
+	} else if (len > 0U) {
+		rc = memcmp(&ate.data, data, len) ? 1 : 0;
+	} else {
+		rc = 0;
+	}
+	if (rc) {
+		return (rc < 0) ? rc : -EIO;
+	}
+
+	return zms_wipe_replaced_entry(fs, id, ate_addr);
+}
+
+/* With ZMS_MOUNT_FLAG_WIPE_STALE: wipe the replaced entry of every valid entry.
+ * A power loss leaves the newest entry's replaced entry unwiped, and a write
+ * whose wipe failed leaves one behind any later entry, so every entry is
+ * checked, not only the newest.
+ * return 0 if OK, errorcode on error.
+ */
+static int zms_wipe_after_mount(struct zms_fs *fs)
+{
+	int rc;
+	int previous_sector_num = ZMS_INVALID_SECTOR_NUM;
+	uint64_t wlk_addr = fs->ate_wra;
+	uint64_t ate_addr;
+	uint8_t current_cycle;
+	struct zms_ate ate;
+
+	/* fs->ate_wra points to the next write slot, not to a valid ATE. */
+	rc = zms_compute_prev_addr(fs, &wlk_addr);
+	if (rc) {
+		return rc;
+	}
+
+	while (wlk_addr != fs->ate_wra) {
+		ate_addr = wlk_addr;
+		rc = zms_prev_ate(fs, &wlk_addr, &ate);
+		if (rc) {
+			return rc;
+		}
+		if (ate.id == ZMS_HEAD_ID) {
+			/* garbage collection replaces nothing that the erase does not wipe */
+			continue;
+		}
+
+		rc = zms_get_cycle_on_sector_change(fs, ate_addr, previous_sector_num,
+						    &current_cycle);
+		if (rc) {
+			return rc;
+		}
+		previous_sector_num = SECTOR_NUM(ate_addr);
+		if (!zms_ate_valid_different_sector(fs, &ate, current_cycle)) {
+			continue;
+		}
+
+		rc = zms_wipe_replaced_entry(fs, ate.id, ate_addr);
+		if (rc) {
+			return rc;
+		}
+	}
+
+	return 0;
+}
+
 /* garbage collection: the address ate_wra has been updated to the new sector
  * that has just been started. The data to gc is in the sector after this new
  * sector.
@@ -1659,6 +1831,9 @@ end:
 		rc = zms_lookup_cache_rebuild(fs);
 	}
 #endif
+	if ((!rc) && (fs->mount_flags & ZMS_MOUNT_FLAG_WIPE_STALE)) {
+		rc = zms_wipe_after_mount(fs);
+	}
 	/* If the sector is empty add a gc done ate to avoid having insufficient
 	 * space when doing gc.
 	 */
@@ -1717,6 +1892,15 @@ static int zms_mount_internal(struct zms_fs *fs, bool wipe_on_failure)
 	/* check that the write block size is supported */
 	if (write_block_size > ZMS_BLOCK_SIZE || write_block_size == 0) {
 		LOG_ERR("Unsupported write block size");
+		return -EINVAL;
+	}
+
+	/* Wiping overwrites programmed data in place, which needs a device without
+	 * explicit erase.
+	 */
+	if ((fs->mount_flags & ZMS_MOUNT_FLAG_WIPE_STALE) &&
+	    (flash_params_get_erase_cap(fs->flash_parameters) & FLASH_ERASE_C_EXPLICIT)) {
+		LOG_ERR("ZMS_MOUNT_FLAG_WIPE_STALE needs a device without explicit erase");
 		return -EINVAL;
 	}
 
@@ -1917,6 +2101,12 @@ no_cached_entry:
 			rc = zms_flash_write_entry(fs, id, data, len);
 			if (rc) {
 				goto end;
+			}
+			if (fs->mount_flags & ZMS_MOUNT_FLAG_WIPE_STALE) {
+				rc = zms_wipe_after_write(fs, id, data, len);
+				if (rc) {
+					goto end;
+				}
 			}
 			break;
 		}
