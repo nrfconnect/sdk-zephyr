@@ -14,6 +14,9 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/shell/shell.h>
 #include <zephyr/irq.h>
+#if defined(CONFIG_IRONSIDE_TE_CLIENT)
+#include <ironside_client/services/platform.h>
+#endif
 
 LOG_MODULE_REGISTER(clock_control, CONFIG_CLOCK_CONTROL_LOG_LEVEL);
 
@@ -179,6 +182,17 @@ static void nrf54l_errata_30_workaround(void)
 	while (FIELD_GET(CLOCK_XO_STAT_STATE_Msk, NRF_CLOCK->XO.STAT) !=
 	       CLOCK_XO_STAT_STATE_Running) {
 	}
+#if defined(CONFIG_IRONSIDE_TE_CLIENT)
+	/*
+	 * The trim registers are secure-only. IronSide TE refuses the call when it
+	 * preempted another secure call: the trim then waits for the next HFXO start.
+	 */
+	int32_t status = ironside_platform_hfpll_trim();
+
+	if (status != 0) {
+		LOG_WRN("HFPLL trim failed: %d", status);
+	}
+#else
 	const uint32_t higher_bits = *((volatile uint32_t *)0x50120820UL) & 0xFFFFFFC0;
 	*((volatile uint32_t *)0x50120864UL) = 1 | BIT(31);
 	*((volatile uint32_t *)0x50120848UL) = 1;
@@ -203,6 +217,7 @@ static void nrf54l_errata_30_workaround(void)
 
 	*((volatile uint32_t *)0x50120848UL) = 0;
 	*((volatile uint32_t *)0x50120864UL) = 0;
+#endif /* CONFIG_IRONSIDE_TE_CLIENT */
 }
 
 #if CONFIG_CLOCK_CONTROL_NRF_HFINT_CALIBRATION_PERIOD
