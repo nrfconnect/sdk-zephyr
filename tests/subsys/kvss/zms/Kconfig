@@ -13,4 +13,11 @@ config TEST_ZMS_SIMULATOR
 	  the regular flash API.
 	  The tests must be run only on qemu_x86 or native_sim target.
 
+config TEST_ZMS_WIPE_STALE
+	bool "Mount with ZMS_MOUNT_FLAG_WIPE_STALE by default"
+	depends on TEST_ZMS_SIMULATOR && FLASH_HAS_NO_EXPLICIT_ERASE
+	help
+	  Runs every test that does not choose its own mount flags with
+	  ZMS_MOUNT_FLAG_WIPE_STALE set.
+
 source "Kconfig.zephyr"
