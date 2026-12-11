@@ -254,6 +254,38 @@ class PeriphconfBuilder:
 
         self._add_peripheral_gpios_spu_permissions_and_ctrlsel(node, skip_ctrlsel=True)
 
+    def gpio_pin_is_configured(self, port: int, num: int) -> bool:
+        """True if any of the macros generated so far configure the given GPIO pin."""
+        return any(
+            macro.name == "PERIPHCONF_SPU_FEATURE_GPIO_PIN" and macro.args[1:3] == [port, num]
+            for macro in self._macros
+        )
+
+    def add_gpio_pin_cfg(
+        self,
+        port: int,
+        num: int,
+        /,
+        *,
+        owner: OwnerId,
+        secure: bool = False,
+        ctrlsel: Ctrlsel | None = None,
+    ) -> None:
+        """Generate macros for assigning a GPIO pin to the given owner, independently of
+        the devicetree.
+
+        The owner ID is rendered as an integer literal, as not all owners have a named
+        constant in the MDK.
+
+        :param port: GPIO port number.
+        :param num: GPIO pin number.
+        :param owner: owner to assign the pin to.
+        :param secure: value of the SPU SECATTR bit for the pin.
+        :param ctrlsel: CTRLSEL value to set for the pin, or None to leave it unset.
+        """
+        gpio_node = find_gpio_node_by_port(self._dt, port)
+        self._configure_gpio_pin(gpio_node, num, secure, ctrlsel, owner=owner)
+
     def _add_global_peripheral_spu_permissions(
         self,
         node: Node,
@@ -696,11 +728,19 @@ class PeriphconfBuilder:
         num: int,
         secure: bool,
         ctrlsel: int | None,
+        owner: OwnerId | None = None,
     ) -> None:
         gpio_addr = dt_reg_addr(gpio_node)
         gpio_port = dt_prop(gpio_node, "port")
         spu_address = get_spu_addr_for_periph(gpio_addr)
         spu_name = self._hw_tables.spu_addr_to_name[spu_address]
+
+        if owner is None:
+            owner_arg = self._owner_id.c_enum
+            comment = f"{spu_name}: P{gpio_port}.{num} permissions"
+        else:
+            owner_arg = str(int(owner))
+            comment = f"{spu_name}: P{gpio_port}.{num} permissions (owner: {owner.name})"
 
         self._macros.append(
             MacroCall(
@@ -710,10 +750,10 @@ class PeriphconfBuilder:
                     gpio_port,
                     num,
                     secure,
-                    self._owner_id.c_enum,
+                    owner_arg,
                     self._lock_value,
                 ],
-                comment=f"{spu_name}: P{gpio_port}.{num} permissions",
+                comment=comment,
             )
         )
 
