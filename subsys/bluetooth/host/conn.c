@@ -2587,6 +2587,14 @@ struct bt_conn *bt_conn_lookup_addr_br(const bt_addr_t *peer)
 			continue;
 		}
 
+		/* The application can hold a reference to the object of a
+		 * connection that is gone while the peer connects again.
+		 */
+		if (conn->state == BT_CONN_DISCONNECTED) {
+			bt_conn_unref(conn);
+			continue;
+		}
+
 		return conn;
 	}
 
@@ -4133,7 +4141,32 @@ static void create_param_setup(const struct bt_conn_le_create_param *param)
 		bt_dev.create_param.window;
 }
 
+#define CONN_LE_OPT_DECISION_ALL                                                                   \
+	(BT_CONN_LE_OPT_DECISIONS | BT_CONN_LE_OPT_DECISIONS_ONLY |                                \
+	 BT_CONN_LE_OPT_DECISIONS_LIST_ONLY)
+
 #if defined(CONFIG_BT_FILTER_ACCEPT_LIST)
+static int create_auto_decision_check(const struct bt_conn_le_create_param *create_param)
+{
+	const uint32_t decisions = create_param->options & CONN_LE_OPT_DECISION_ALL;
+
+	if (decisions == 0) {
+		return 0;
+	}
+
+	/* Each option selects a different initiator filter policy */
+	if (!IS_ENABLED(CONFIG_BT_DECISION_BASED_ADV_FILTERING) || !IS_POWER_OF_TWO(decisions)) {
+		return -EINVAL;
+	}
+
+	/* Only the extended create connection command has the decision filter policies */
+	if (!BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features) || !bt_le_decision_supported()) {
+		return -ENOTSUP;
+	}
+
+	return 0;
+}
+
 int bt_conn_le_create_auto(const struct bt_conn_le_create_param *create_param,
 			   const struct bt_le_conn_param *param)
 {
@@ -4144,8 +4177,17 @@ int bt_conn_le_create_auto(const struct bt_conn_le_create_param *create_param,
 		return -EAGAIN;
 	}
 
+	if (!bt_dev_le_supported()) {
+		return -ENOTSUP;
+	}
+
 	if (!bt_le_conn_params_valid(param)) {
 		return -EINVAL;
+	}
+
+	err = create_auto_decision_check(create_param);
+	if (err) {
+		return err;
 	}
 
 	conn = bt_conn_lookup_state_le(BT_ID_DEFAULT, BT_ADDR_LE_NONE,
@@ -4243,6 +4285,11 @@ static int conn_le_create_common_checks(const bt_addr_le_t *peer,
 		return -EAGAIN;
 	}
 
+	if (!bt_dev_le_supported()) {
+		LOG_DBG("Conn check failed: Controller without LE.");
+		return -ENOTSUP;
+	}
+
 	if (!bt_le_conn_params_valid(conn_param)) {
 		LOG_DBG("Conn check failed: invalid parameters.");
 		return -EINVAL;
@@ -4320,6 +4367,13 @@ int bt_conn_le_create(const bt_addr_le_t *peer, const struct bt_conn_le_create_p
 	err = conn_le_create_common_checks(peer, conn_param);
 	if (err) {
 		return err;
+	}
+
+	/* bt_conn_le_create uses a filter policy that ignores decision PDUs.
+	 * bt_conn_le_create_auto variant must be used.
+	 */
+	if ((create_param->options & CONN_LE_OPT_DECISION_ALL) != 0U) {
+		return -EINVAL;
 	}
 
 	conn = conn_le_create_helper(peer, conn_param);

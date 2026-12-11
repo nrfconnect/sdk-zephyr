@@ -21,6 +21,8 @@
 #include <zephyr/sys/slist.h>
 #include <zephyr/sys/util_macro.h>
 
+#include "decision_internal.h"
+
 /* LL connection parameters */
 #define LE_CONN_LATENCY		0x0000
 #define LE_CONN_TIMEOUT		0x002a
@@ -226,6 +228,11 @@ struct bt_le_ext_adv {
 	/* Current target address */
 	bt_addr_le_t            target_addr;
 
+#if defined(CONFIG_BT_DECISION_BASED_ADV_FILTERING)
+	/* DBAF decision data */
+	struct bt_le_decision_state decision;
+#endif /* CONFIG_BT_DECISION_BASED_ADV_FILTERING */
+
 	ATOMIC_DEFINE(flags, BT_ADV_NUM_FLAGS);
 
 #if defined(CONFIG_BT_LIM_ADV)
@@ -401,6 +408,10 @@ enum bt_dev_cmd {
 	BT_DEV_CMD_LE_READ_ALL_LOCAL_SUPPORTED_FEATURES,
 	/* LE CS Read Local Supported Capabilities [v2] */
 	BT_DEV_CMD_LE_CS_READ_LOCAL_SUPPORTED_CAPABILITIES_V2,
+	/* LE Set Decision Data */
+	BT_DEV_CMD_LE_SET_DECISION_DATA,
+	/* LE Set Decision Instructions */
+	BT_DEV_CMD_LE_SET_DECISION_INSTRUCTIONS,
 
 	/* Total number of commands - must be at the end */
 	BT_DEV_CMD_NUM,
@@ -529,6 +540,14 @@ extern struct bt_dev bt_dev;
 static inline bool bt_dev_cmd_supported(enum bt_dev_cmd cmd)
 {
 	return atomic_test_bit(bt_dev.supported_commands, cmd);
+}
+
+/* Check if the controller supports LE. Without CONFIG_BT_CLASSIC, hci_init() refuses a
+ * controller that does not, so the check is compiled out.
+ */
+static inline bool bt_dev_le_supported(void)
+{
+	return !IS_ENABLED(CONFIG_BT_CLASSIC) || BT_FEAT_LE(bt_dev.features);
 }
 
 /* Assert that the current thread holds the host lock. k_mutex resets the
