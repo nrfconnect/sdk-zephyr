@@ -27,6 +27,7 @@ struct quic_reply_budget {
 
 #if defined(CONFIG_NET_TEST)
 uint16_t quic_test_reply_budget_spent;
+uint64_t quic_test_reset_final_size;
 #endif
 
 static bool quic_reply_budget_take(struct quic_reply_budget *budget)
@@ -147,8 +148,12 @@ ZTESTABLE_STATIC int quic_validate_frame_type(uint8_t frame_type,
 	case QUIC_FRAME_TYPE_PADDING:
 	case QUIC_FRAME_TYPE_PING:
 	case QUIC_FRAME_TYPE_CONNECTION_CLOSE_TRANSPORT:
-	case QUIC_FRAME_TYPE_CONNECTION_CLOSE_APPLICATION:
 		return 0;
+
+	/* RFC 9000 ch. 12.5: only in the application data packet number space */
+	case QUIC_FRAME_TYPE_CONNECTION_CLOSE_APPLICATION:
+		return level == QUIC_SECRET_LEVEL_APPLICATION ||
+		       level == QUIC_SECRET_LEVEL_EARLY ? 0 : -EPROTO;
 
 	case QUIC_FRAME_TYPE_ACK:
 	case QUIC_FRAME_TYPE_ACK_ECN:
@@ -188,6 +193,22 @@ ZTESTABLE_STATIC int quic_validate_frame_type(uint8_t frame_type,
 	}
 }
 
+/* Give back the slot of the stream limit that a peer stream took when it
+ * never opened. The total goes back too: it feeds the limit handed out for
+ * STREAMS_BLOCKED, so retransmissions of such a stream would otherwise grow
+ * the advertised limit without bound.
+ */
+static void quic_stream_limit_give_back(struct quic_endpoint *ep, bool is_bidi)
+{
+	if (is_bidi && ep->rx_sl.open_bidi > 0) {
+		ep->rx_sl.open_bidi--;
+		ep->rx_sl.total_bidi--;
+	} else if (!is_bidi && ep->rx_sl.open_uni > 0) {
+		ep->rx_sl.open_uni--;
+		ep->rx_sl.total_uni--;
+	}
+}
+
 /*
  * Handle STREAM frame (frame types 0x08 - 0x0f)
  *
@@ -204,6 +225,59 @@ ZTESTABLE_STATIC int quic_validate_frame_type(uint8_t frame_type,
  *   0x02 (LEN): Length field present
  *   0x01 (FIN): Final frame of stream
  */
+/* Tell whether a peer-initiated stream with this sequence number has been
+ * opened already.
+ */
+ZTESTABLE_STATIC bool stream_seq_was_opened(const struct quic_stream_seq_set *set, uint64_t seq)
+{
+	if (seq >= set->next) {
+		return false;
+	}
+
+	for (uint8_t i = 0; i < set->gap_count; i++) {
+		if (set->gaps[i] == seq) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/* Tell whether there is room to remember the streams that opening this
+ * one leaves unused below it.
+ */
+ZTESTABLE_STATIC bool stream_seq_gaps_fit(const struct quic_stream_seq_set *set, uint64_t seq)
+{
+	if (seq <= set->next) {
+		return true;
+	}
+
+	return seq - set->next <= ARRAY_SIZE(set->gaps) - set->gap_count;
+}
+
+ZTESTABLE_STATIC void stream_seq_mark_opened(struct quic_stream_seq_set *set, uint64_t seq)
+{
+	if (seq >= set->next) {
+		/* The streams in between are opened implicitly but not used
+		 * yet. stream_seq_gaps_fit() made sure they fit.
+		 */
+		for (uint64_t gap = set->next; gap < seq; gap++) {
+			set->gaps[set->gap_count++] = gap;
+		}
+
+		set->next = seq + 1U;
+
+		return;
+	}
+
+	for (uint8_t i = 0; i < set->gap_count; i++) {
+		if (set->gaps[i] == seq) {
+			set->gaps[i] = set->gaps[--set->gap_count];
+			break;
+		}
+	}
+}
+
 static int handle_stream_frame(struct quic_endpoint *ep,
 			       const uint8_t *buf, size_t len,
 			       size_t *consumed,
@@ -272,6 +346,40 @@ static int handle_stream_frame(struct quic_endpoint *ep,
 	/* Find or create the stream */
 	stream = quic_find_stream(conn, ep, stream_id);
 	if (stream == NULL) {
+		bool local_init = ((stream_id & 1U) != 0U) == ep->is_server;
+		struct quic_stream_seq_set *opened =
+			((stream_id & 2U) == 0U) ? &ep->rx_sl.opened_bidi : &ep->rx_sl.opened_uni;
+
+		/* Stream IDs are used in order (RFC 9000 ch. 2.1), so a stream
+		 * of ours with an ID below the next one we would open was
+		 * opened before, and one at or above it was never created. A
+		 * STREAM frame for a stream of ours that was never created is
+		 * a connection error of type STREAM_STATE_ERROR (ch. 19.8).
+		 */
+		if (local_init && (stream_id >> 2) >= *quic_stream_id_counter(conn, stream_id)) {
+			NET_DBG("[EP:%p/%d] STREAM frame for stream %" PRIu64
+				" that was never opened",
+				ep, quic_get_by_ep(ep), stream_id);
+			quic_endpoint_send_connection_close(
+				ep, QUIC_ERROR_STREAM_STATE_ERROR,
+				"STREAM for a stream that was never opened");
+			return -EPROTO;
+		}
+
+		/* A stream that is not found can be one that was closed
+		 * already, and the frame a late one, for example a FIN that
+		 * crossed our STOP_SENDING. All its data was received or is
+		 * not wanted any more, so the frame is discarded (RFC 9000
+		 * ch. 3.2) instead of opening the stream again.
+		 */
+		if (local_init || stream_seq_was_opened(opened, stream_id >> 2)) {
+			NET_DBG("[EP:%p/%d] STREAM frame for closed stream %" PRIu64 " ignored",
+				ep, quic_get_by_ep(ep), stream_id);
+			*consumed = pos + data_len;
+
+			return pos + data_len;
+		}
+
 		/*
 		 * This is a new peer-initiated stream. Before allocating a slot,
 		 * verify the peer has not exceeded the stream limit we advertised.
@@ -294,7 +402,11 @@ static int handle_stream_frame(struct quic_endpoint *ep,
 		if (peer_init) {
 			uint64_t limit = is_bidi ? ep->rx_sl.max_bidi : ep->rx_sl.max_uni;
 
-			if (stream_seq >= limit) {
+			/* The stream IDs a peer leaves unused count against
+			 * its limit too, so with the limit kept there is
+			 * always room to remember them.
+			 */
+			if (stream_seq >= limit || !stream_seq_gaps_fit(opened, stream_seq)) {
 				NET_ERR("[EP:%p/%d] Stream %" PRIu64
 					" exceeds our %s limit %" PRIu64
 					", sending STREAM_LIMIT_ERROR",
@@ -321,20 +433,10 @@ static int handle_stream_frame(struct quic_endpoint *ep,
 		stream = quic_create_stream_from_peer(conn, ep, stream_id);
 		if (stream == NULL) {
 			/* Pool exhausted, roll back the counters we just
-			 * incremented. The total must go back too: no stream
-			 * ever opened, and the totals feed the limit handed
-			 * out for STREAMS_BLOCKED, so retransmissions of an
-			 * unallocatable stream would otherwise grow the
-			 * advertised limit without bound.
+			 * incremented.
 			 */
 			if (peer_init) {
-				if (is_bidi && ep->rx_sl.open_bidi > 0) {
-					ep->rx_sl.open_bidi--;
-					ep->rx_sl.total_bidi--;
-				} else if (!is_bidi && ep->rx_sl.open_uni > 0) {
-					ep->rx_sl.open_uni--;
-					ep->rx_sl.total_uni--;
-				}
+				quic_stream_limit_give_back(ep, is_bidi);
 			}
 
 			NET_DBG("[CO:%p/%d] Failed to create stream %" PRIu64,
@@ -342,8 +444,9 @@ static int handle_stream_frame(struct quic_endpoint *ep,
 			return -ENOMEM;
 		}
 
-		sys_slist_find_and_remove(&conn->streams, &stream->node);
-		sys_slist_prepend(&conn->streams, &stream->node);
+		if (!local_init) {
+			stream_seq_mark_opened(opened, stream_id >> 2);
+		}
 
 		/* The reference of the new stream goes to the accept queue,
 		 * where the application can take the stream and close it at
@@ -351,13 +454,26 @@ static int handle_stream_frame(struct quic_endpoint *ep,
 		 */
 		quic_stream_ref(stream);
 
-		/* Queue for accept() call */
-		k_fifo_put(&conn->incoming.stream_q, stream);
+		/* Queue for accept() call. The socket can be closed while
+		 * the stream was set up, and the stream is released then.
+		 */
+		if (!quic_ctx_queue_incoming_stream(conn, stream)) {
+			/* The stream was released without its endpoint, so
+			 * its release gave nothing back to the stream limit.
+			 * The frame is consumed: an error would drop the rest
+			 * of the packet and the peer would send it again.
+			 */
+			if (peer_init) {
+				quic_stream_limit_give_back(ep, is_bidi);
+			}
+
+			*consumed = pos + data_len;
+			ret = pos + data_len;
+			goto out;
+		}
 
 		NET_DBG("[CO:%p/%d] Queued new incoming stream %" PRIu64 " for accept on sock %d",
 			conn, quic_get_by_conn(conn), stream_id, conn->sock);
-
-		k_sem_give(&conn->incoming.stream_sem);
 
 		k_yield();
 	}
@@ -447,6 +563,8 @@ static int handle_reset_stream_frame(struct quic_endpoint *ep,
 		NET_DBG("[ST:%p/%d] RESET_STREAM: woke blocked readers on "
 			"stream %" PRIu64, stream, quic_get_by_stream(stream),
 			stream_id);
+
+		quic_stream_unref(stream);
 	}
 
 	return pos;
@@ -454,7 +572,8 @@ static int handle_reset_stream_frame(struct quic_endpoint *ep,
 
 static int quic_send_reset_stream(struct quic_endpoint *ep,
 				  uint64_t stream_id,
-				  uint64_t error_code)
+				  uint64_t error_code,
+				  uint64_t final_size)
 {
 	uint8_t frame[32];
 	int pos = 0;
@@ -474,11 +593,16 @@ static int quic_send_reset_stream(struct quic_endpoint *ep,
 	}
 	pos += n;
 
-	n = quic_put_varint(&frame[pos], sizeof(frame) - pos, 0 /* final_size */);
+	/* The final size of the stream (RFC 9000 ch. 4.5) */
+	n = quic_put_varint(&frame[pos], sizeof(frame) - pos, final_size);
 	if (n <= 0) {
 		return -EINVAL;
 	}
 	pos += n;
+
+#if defined(CONFIG_NET_TEST)
+	quic_test_reset_final_size = final_size;
+#endif
 
 	NET_DBG("[EP:%p/%d] Sending RESET_STREAM: stream=%" PRIu64
 		" error=0x%" PRIx64,
@@ -533,7 +657,9 @@ static int handle_stop_sending_frame(struct quic_endpoint *ep,
 {
 	uint64_t stream_id, error_code;
 	struct quic_stream *stream;
+	uint64_t final_size;
 	bool local_init;
+	bool repeated;
 	bool is_uni;
 	int pos = 1;
 	int ret;
@@ -601,7 +727,7 @@ static int handle_stop_sending_frame(struct quic_endpoint *ep,
 		 * one that is closed already, which is fine, so only an ID
 		 * past everything opened so far is taken as never created.
 		 */
-		if (conn != NULL && (stream_id >> 2) >= conn->stream_id_counter) {
+		if (conn != NULL && (stream_id >> 2) >= *quic_stream_id_counter(conn, stream_id)) {
 			NET_DBG("[EP:%p/%d] STOP_SENDING for stream %" PRIu64
 				" that was never opened",
 				ep, quic_get_by_ep(ep), stream_id);
@@ -612,16 +738,45 @@ static int handle_stop_sending_frame(struct quic_endpoint *ep,
 		}
 	}
 
-	if (stream != NULL && stream->tx_reset) {
-		if (quic_reply_budget_take(budget)) {
-			quic_send_reset_stream(ep, stream_id, error_code);
-		}
-	} else if (stream != NULL) {
-		/* Send RESET_STREAM, our TX side is being abandoned */
-		quic_send_reset_stream(ep, stream_id, error_code);
+	if (stream == NULL) {
+		return pos;
+	}
 
-		/* Mark TX side as reset so future sends return an error */
+	/* The final size is fixed by the first reset: the end of the data
+	 * queued for sending by then, which can be more than bytes_sent while
+	 * a send is under way or a rejected 0-RTT replay is pending. The send
+	 * paths check tx_reset under the same lock before they queue or
+	 * replay data, so nothing is sent past the final size, and every
+	 * RESET_STREAM for the stream carries the same value.
+	 *
+	 * The peer counts the final size against connection flow control
+	 * (RFC 9000 ch. 4.5), so the sent counters are raised to it here and
+	 * the send paths leave them alone once the stream is reset.
+	 */
+	k_mutex_lock(&stream->tx_lock, K_FOREVER);
+
+	repeated = stream->tx_reset;
+	if (!repeated) {
 		stream->tx_reset = true;
+		stream->tx_final_size = stream->tx_buf.base_offset + stream->tx_buf.len;
+
+		if (stream->tx_final_size > stream->bytes_sent) {
+			ep->tx_fc.bytes_sent += stream->tx_final_size - stream->bytes_sent;
+			stream->bytes_sent = stream->tx_final_size;
+		}
+	}
+
+	final_size = stream->tx_final_size;
+
+	k_mutex_unlock(&stream->tx_lock);
+
+	if (repeated) {
+		if (quic_reply_budget_take(budget)) {
+			quic_send_reset_stream(ep, stream_id, error_code, final_size);
+		}
+	} else {
+		/* Send RESET_STREAM, our TX side is being abandoned */
+		quic_send_reset_stream(ep, stream_id, error_code, final_size);
 
 		/*
 		 * Wake any thread blocked in zsock_recv() or waiting on
@@ -636,6 +791,10 @@ static int handle_stop_sending_frame(struct quic_endpoint *ep,
 		NET_DBG("[ST:%p/%d] STOP_SENDING: sent RESET_STREAM and woke "
 			"stream %" PRIu64,
 			stream, quic_get_by_stream(stream), stream_id);
+	}
+
+	if (stream != NULL) {
+		quic_stream_unref(stream);
 	}
 
 	return pos;
@@ -756,6 +915,8 @@ static int handle_max_stream_data_frame(struct quic_endpoint *ep,
 				(void)quic_replay_rejected_early_data(ep);
 			}
 		}
+
+		quic_stream_unref(stream);
 	} else {
 		NET_DBG("[EP:%p/%d] MAX_STREAM_DATA: stream=%" PRIu64
 			" not found, max=%" PRIu64,
@@ -991,10 +1152,15 @@ static int handle_stream_data_blocked_frame(struct quic_endpoint *ep,
 
 	/* Find the stream and send MAX_STREAM_DATA */
 	stream = quic_find_stream_by_id(ep, stream_id);
-	if (stream != NULL && stream->local_max_data > max_stream_data &&
-	    quic_reply_budget_take(budget)) {
+	if (stream == NULL) {
+		return pos;
+	}
+
+	if (stream->local_max_data > max_stream_data && quic_reply_budget_take(budget)) {
 		quic_send_max_stream_data(ep, stream);
 	}
+
+	quic_stream_unref(stream);
 
 	return pos;
 }
@@ -1845,6 +2011,7 @@ static int handle_connection_close_frame(struct quic_endpoint *ep,
 {
 	size_t pos = 0;
 	uint8_t frame_type = data[pos++];
+	struct quic_context *ctx;
 	uint64_t error_code;
 	uint64_t frame_type_field = 0;
 	uint64_t reason_len;
@@ -1898,6 +2065,24 @@ static int handle_connection_close_frame(struct quic_endpoint *ep,
 	}
 
 	pos += reason_len;
+
+	ep->draining = true;
+
+	/* Keep what the peer said for the application to read. A connection
+	 * that is still on its listening context has no socket to read it
+	 * from. Only the first close is kept: the connection is draining
+	 * after it, and the application may be reading what was stored.
+	 */
+	ctx = quic_find_context(ep);
+	if (ctx != NULL && !ctx->is_listening &&
+	    !atomic_test_bit(&ctx->flags, QUIC_CONTEXT_PEER_CLOSED)) {
+		ctx->peer_close.error_code = error_code;
+		ctx->peer_close.frame_type = frame_type_field;
+		ctx->peer_close.application =
+			frame_type == QUIC_FRAME_TYPE_CONNECTION_CLOSE_APPLICATION;
+		atomic_set_bit(&ctx->flags, QUIC_CONTEXT_PEER_CLOSED);
+	}
+
 	*consumed = pos;
 
 	return 0;

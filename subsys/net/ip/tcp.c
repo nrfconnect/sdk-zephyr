@@ -871,7 +871,9 @@ static void tcp_conn_clear_accepted(struct tcp *accepted_conn)
 	SYS_SLIST_FOR_EACH_CONTAINER(&tcp_conns, conn, next) {
 		k_mutex_lock(&conn->lock, K_FOREVER);
 
-		if (net_context_get_state(conn->context) != NET_CONTEXT_LISTENING &&
+		/* A connection is on the list before it gets its context */
+		if (conn->context != NULL &&
+		    net_context_get_state(conn->context) != NET_CONTEXT_LISTENING &&
 		    conn->accepted_conn == accepted_conn) {
 			conn->accepted_conn = NULL;
 		}
@@ -903,9 +905,14 @@ static void tcp_conn_release(struct k_work *work)
 	if (net_context_get_state(conn->context) == NET_CONTEXT_LISTENING) {
 		/* If listening context, loop over active connections and clear
 		 * any `accepted_conn` backpointer if set to current context.
+		 * The context stops referring to the listener under the same
+		 * lock, so that tcp_recv() cannot set such a pointer after
+		 * the loop.
 		 */
-
+		k_mutex_lock(&tcp_lock, K_FOREVER);
+		conn->context->tcp = NULL;
 		tcp_conn_clear_accepted(conn);
+		k_mutex_unlock(&tcp_lock);
 	}
 
 	k_mutex_lock(&conn->lock, K_FOREVER);
@@ -1824,6 +1831,28 @@ static void tcp_out(struct tcp *conn, uint8_t flags)
 	(void)tcp_out_ext(conn, flags, 0 /* no data */, conn->seq + conn->unacked_len);
 }
 
+/* Send a SYN or SYN-ACK. The handshake options go on every one of them,
+ * retransmissions included, as the peer may only receive a retransmitted one.
+ */
+static int tcp_out_syn(struct tcp *conn, uint8_t flags, uint32_t seq)
+{
+	int ret;
+
+	conn->send_options.mss_found = true;
+	if ((flags & ACK) != 0) {
+		conn->send_options.sack_perm_found = conn->sack_perm;
+	} else {
+		conn->send_options.sack_perm_found = tcp_sack_supported();
+	}
+
+	ret = tcp_out_ext(conn, flags, 0, seq);
+
+	conn->send_options.mss_found = false;
+	conn->send_options.sack_perm_found = false;
+
+	return ret;
+}
+
 static int tcp_pkt_pull(struct net_pkt *pkt, size_t len, size_t total)
 {
 	int ret = 0;
@@ -2135,10 +2164,10 @@ static void tcp_resend_data(struct k_work *work)
 
 	switch (conn->state) {
 	case TCP_SYN_SENT:
-		(void)tcp_out_ext(conn, SYN, 0, conn->seq - 1);
+		(void)tcp_out_syn(conn, SYN, conn->seq - 1);
 		break;
 	case TCP_SYN_RECEIVED:
-		(void)tcp_out_ext(conn, SYN | ACK, 0, conn->seq - 1);
+		(void)tcp_out_syn(conn, SYN | ACK, conn->seq - 1);
 		break;
 	case TCP_ESTABLISHED:
 	case TCP_CLOSE_WAIT:
@@ -2369,6 +2398,21 @@ static void tcp_conn_ref(struct tcp *conn)
 	NET_DBG("[%p] ref_count: %d", conn, ref_count);
 }
 
+/* Take a reference to a connection, unless it is already about to be released */
+static bool tcp_conn_ref_unless_released(struct tcp *conn)
+{
+	atomic_val_t ref_count;
+
+	do {
+		ref_count = atomic_get(&conn->ref_count);
+		if (ref_count == 0) {
+			return false;
+		}
+	} while (!atomic_cas(&conn->ref_count, ref_count, ref_count + 1));
+
+	return true;
+}
+
 static struct tcp *tcp_conn_alloc(void)
 {
 	struct tcp *conn = NULL;
@@ -2525,23 +2569,56 @@ static enum net_verdict tcp_recv(struct net_conn *net_conn,
 
 
 	if (th_flags(th) & SYN && !(th_flags(th) & ACK)) {
-		struct tcp *conn_old = ((struct net_context *)user_data)->tcp;
+		struct net_context *listen_ctx = user_data;
+		struct tcp *conn_old;
+
+		/* A listening connection is released under tcp_lock. The
+		 * reference keeps it and its context from being released,
+		 * and used for another listener, until the new connection
+		 * points to it.
+		 */
+		k_mutex_lock(&tcp_lock, K_FOREVER);
+		conn_old = listen_ctx->tcp;
+		if (conn_old != NULL && !tcp_conn_ref_unless_released(conn_old)) {
+			conn_old = NULL;
+		}
+		k_mutex_unlock(&tcp_lock);
 
 		if (conn_old == NULL || tcp_backlog_is_full(conn_old)) {
 			/* If the connection backlog is full, ignore the SYN
 			 * packet (same behavior as on Linux). Retransmitted SYN
 			 * attempts may be successful later.
 			 */
+			if (conn_old != NULL) {
+				(void)tcp_conn_unref(conn_old);
+			}
+
 			goto out;
 		}
 
 		conn = tcp_conn_new(pkt, th);
 		if (!conn) {
 			NET_ERR("Cannot allocate a new TCP connection");
+			(void)tcp_conn_unref(conn_old);
 			goto in;
 		}
 
+		k_mutex_lock(&tcp_lock, K_FOREVER);
 		conn->accepted_conn = conn_old;
+
+		/* The buffer sizes set on the listener apply to the
+		 * connections it accepts. tcp_in() applies them before the
+		 * SYN-ACK is sent.
+		 */
+#if defined(CONFIG_NET_CONTEXT_RCVBUF)
+		conn->context->options.rcvbuf = conn_old->context->options.rcvbuf;
+#endif
+#if defined(CONFIG_NET_CONTEXT_SNDBUF)
+		conn->context->options.sndbuf = conn_old->context->options.sndbuf;
+#endif
+		k_mutex_unlock(&tcp_lock);
+
+		(void)tcp_conn_unref(conn_old);
 	}
 in:
 	if (conn) {
@@ -2828,6 +2905,8 @@ err:
  *	-------	--------	-----------------------------------------------
  *	  0	  0		SEG.SEQ = RCV.NXT
  *	  0	 >0		RCV.NXT =< SEG.SEQ < RCV.NXT+RCV.WND
+ *			     or SEG.SEQ = RCV.NXT+RCV.WND for an ACK
+ *			     without SYN, FIN or RST
  *	 >0	  0		not acceptable
  *	 >0	 >0		RCV.NXT =< SEG.SEQ < RCV.NXT+RCV.WND
  *			     or RCV.NXT =< SEG.SEQ+SEG.LEN-1 <RCV.NXT+RCV.WND
@@ -2840,8 +2919,17 @@ static bool tcp_validate_seq(struct tcp *conn, struct tcphdr *hdr, size_t len)
 
 	if (conn->recv_win > 0) {
 		if (len == 0) {
+			int32_t right = net_tcp_seq_cmp(th_seq(hdr), conn->ack + conn->recv_win);
+
+			/* Accept an ACK at the right edge, as a peer that has sent
+			 * the whole window uses that SEQ (Linux and BSD do the same).
+			 * SYN and FIN would fall outside the window; a RST must be
+			 * inside it.
+			 */
 			return ((net_tcp_seq_cmp(th_seq(hdr), conn->ack) >= 0) &&
-				(net_tcp_seq_cmp(th_seq(hdr), conn->ack + conn->recv_win) < 0));
+				((right < 0) ||
+				 ((right == 0) &&
+				  ((th_flags(hdr) & (ACK | SYN | FIN | RST)) == ACK))));
 		}
 		return (((net_tcp_seq_cmp(th_seq(hdr), conn->ack) >= 0) &&
 			 (net_tcp_seq_cmp(th_seq(hdr), conn->ack + conn->recv_win) < 0)) ||
@@ -3340,17 +3428,11 @@ static enum net_verdict tcp_in(struct tcp *conn, struct net_pkt *pkt,
 				tcp_backlog_dec(conn->accepted_conn);
 			}
 
-			/* Make sure our MSS is also sent in the ACK */
-			conn->send_options.mss_found = true;
-			conn->send_options.sack_perm_found =
-				tcp_sack_supported() &&
+			conn->sack_perm = tcp_sack_supported() &&
 				conn->recv_options.sack_perm_found;
-			conn->sack_perm = conn->send_options.sack_perm_found;
 			conn->isn_peer = th_seq(th);
 			conn_ack(conn, th_seq(th) + 1); /* capture peer's isn */
-			tcp_out(conn, SYN | ACK);
-			conn->send_options.mss_found = false;
-			conn->send_options.sack_perm_found = false;
+			(void)tcp_out_syn(conn, SYN | ACK, conn->seq);
 			conn_seq(conn, + 1);
 			next = TCP_SYN_RECEIVED;
 
@@ -4238,17 +4320,13 @@ static int tcp_start_handshake(struct tcp *conn)
 	/* Start the connection handshake */
 	k_mutex_lock(&conn->lock, K_FOREVER);
 	tcp_check_sock_options(conn);
-	conn->send_options.mss_found = true;
-	conn->send_options.sack_perm_found = tcp_sack_supported();
-	ret = tcp_out_ext(conn, SYN, 0 /* no data */, conn->seq);
+	ret = tcp_out_syn(conn, SYN, conn->seq);
 	if (ret < 0) {
 		k_mutex_unlock(&conn->lock);
 		return ret;
 	}
 	tcp_setup_retransmission(conn);
 
-	conn->send_options.mss_found = false;
-	conn->send_options.sack_perm_found = false;
 	conn_seq(conn, + 1);
 	conn_state(conn, TCP_SYN_SENT);
 	tcp_conn_ref(conn);
