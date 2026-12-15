@@ -18,7 +18,7 @@ nvic: &cpuapp_nvic {};
 / {
 	chosen {
 		zephyr,bt-hci = &bt_hci_sdc;
-		zephyr,entropy = &psa_rng;
+		zephyr,entropy = &rng;
 	};
 
 	soc {
@@ -29,12 +29,12 @@ nvic: &cpuapp_nvic {};
 
 	psa_rng: psa-rng {
 		compatible = "zephyr,psa-crypto-rng";
-		status = "okay";
+		status = "disabled";
 	};
 
 	rng: rng {
 		compatible = "nordic,nrf-cracen-ctrdrbg";
-		status = "disabled";
+		status = "okay";
 	};
 
 	ipc {
