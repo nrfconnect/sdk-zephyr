@@ -120,6 +120,19 @@
 			zephyr,memory-region = "NRF_KMU_CRACEN_EXCHANGE";
 		};
 
+#ifndef USE_NON_SECURE_ADDRESS_MAP
+		/*
+		 * GDRAM at the base of RAM2 for LMAC/firmware statistics.
+		 * Reserved by the nRF71 Wi-Fi driver linker script; the host
+		 * application must not place data here or access it.
+		 */
+		nrf71_wifi_fw_stats_shm: memory@200c0000 {
+			compatible = "zephyr,memory-region", "mmio-sram";
+			reg = <0x200c0000 DT_SIZE_K(96)>;
+			zephyr,memory-region = "NRF71_WIFI_FW_STATS_SHM";
+		};
+#endif
+
 		nrf_mpc: memory@50041000 {
 			compatible = "nordic,nrf-mpc";
 			reg = <0x50041000 0x1000>;
@@ -231,10 +244,14 @@
 					#size-cells = <1>;
 				};
 
-				ram02_sram: memory@c0000 {
+				/*
+				 * RAM2: 96 KiB at 0x200C0000 is nrf71_wifi_fw_stats_shm.
+				 * Application RAM continues in ram02_upper (32 KiB).
+				 */
+				ram02_upper: memory@d8000 {
 					compatible = "mmio-sram";
-					reg = <0xc0000 DT_SIZE_K(128)>;
-					ranges = <0x0 0xc0000 DT_SIZE_K(128)>;
+					reg = <0xd8000 DT_SIZE_K(32)>;
+					ranges = <0x0 0xd8000 DT_SIZE_K(32)>;
 					#address-cells = <1>;
 					#size-cells = <1>;
 				};
