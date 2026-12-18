@@ -334,7 +334,7 @@ void bt_send_one_host_num_completed_packets(uint16_t handle)
 	hc->handle = sys_cpu_to_le16(handle);
 	hc->count  = sys_cpu_to_le16(1);
 
-	err = bt_hci_cmd_send(BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS, buf);
+	err = bt_hci_cmd_send(BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS, net_buf_take_plain(&buf));
 	BT_ASSERT_MSG(err == 0, "Unable to send Host NCP (err %d)", err);
 }
 
@@ -404,7 +404,7 @@ void bt_hci_host_num_completed_packets(struct net_buf *buf)
 	hc->handle = sys_cpu_to_le16(handle);
 	hc->count  = sys_cpu_to_le16(1);
 
-	bt_hci_cmd_send(BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS, buf);
+	bt_hci_cmd_send(BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS, net_buf_take_plain(&buf));
 }
 #endif /* defined(CONFIG_BT_HCI_ACL_FLOW_CONTROL) */
 
@@ -1036,7 +1036,7 @@ int bt_le_create_conn_ext(const struct bt_conn *conn)
 	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags,
 				  BT_DEV_INITIATING, true);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_EXT_CREATE_CONN, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_EXT_CREATE_CONN, net_buf_take_plain(&buf), NULL);
 }
 
 int bt_le_create_conn_synced(const struct bt_conn *conn, const struct bt_le_ext_adv *adv,
@@ -1084,7 +1084,8 @@ int bt_le_create_conn_synced(const struct bt_conn *conn, const struct bt_le_ext_
 
 	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags, BT_DEV_INITIATING, true);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_EXT_CREATE_CONN_V2, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_EXT_CREATE_CONN_V2, net_buf_take_plain(&buf),
+				    NULL);
 }
 
 static int bt_le_create_conn_legacy(const struct bt_conn *conn)
@@ -1142,7 +1143,7 @@ static int bt_le_create_conn_legacy(const struct bt_conn *conn)
 	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags,
 				  BT_DEV_INITIATING, true);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_CONN, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_CONN, net_buf_take_plain(&buf), NULL);
 }
 
 int bt_le_create_conn(const struct bt_conn *conn)
@@ -1168,7 +1169,8 @@ int bt_le_create_conn_cancel(void)
 	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags,
 				  BT_DEV_INITIATING, false);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_CONN_CANCEL, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_CONN_CANCEL, net_buf_take_plain(&buf),
+				    NULL);
 }
 #endif /* CONFIG_BT_CENTRAL */
 
@@ -1186,7 +1188,7 @@ int bt_hci_disconnect(uint16_t handle, uint8_t reason)
 	disconn->handle = sys_cpu_to_le16(handle);
 	disconn->reason = reason;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_DISCONNECT, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_DISCONNECT, net_buf_take_plain(&buf), NULL);
 }
 
 static uint16_t disconnected_handles[CONFIG_BT_MAX_CONN];
@@ -1330,7 +1332,8 @@ int bt_hci_le_read_remote_features(struct bt_conn *conn)
 	cp = net_buf_add(buf, sizeof(*cp));
 	cp->handle = sys_cpu_to_le16(conn->handle);
 	/* Results in BT_HCI_EVT_LE_REMOTE_FEAT_COMPLETE */
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_REMOTE_FEATURES, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_REMOTE_FEATURES, net_buf_take_plain(&buf),
+				    NULL);
 }
 
 int bt_hci_read_remote_version(struct bt_conn *conn)
@@ -1355,7 +1358,7 @@ int bt_hci_read_remote_version(struct bt_conn *conn)
 	cp = net_buf_add(buf, sizeof(*cp));
 	cp->handle = sys_cpu_to_le16(conn->handle);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_READ_REMOTE_VERSION_INFO, buf,
+	return bt_hci_cmd_send_sync(BT_HCI_OP_READ_REMOTE_VERSION_INFO, net_buf_take_plain(&buf),
 				    NULL);
 }
 
@@ -1377,7 +1380,7 @@ int bt_le_set_data_len(struct bt_conn *conn, uint16_t tx_octets, uint16_t tx_tim
 	cp->tx_octets = sys_cpu_to_le16(tx_octets);
 	cp->tx_time = sys_cpu_to_le16(tx_time);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DATA_LEN, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DATA_LEN, net_buf_take_plain(&buf), NULL);
 }
 
 #if defined(CONFIG_BT_USER_PHY_UPDATE)
@@ -1396,7 +1399,7 @@ static int hci_le_read_phy(struct bt_conn *conn)
 	cp = net_buf_add(buf, sizeof(*cp));
 	cp->handle = sys_cpu_to_le16(conn->handle);
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_PHY, buf, &rsp);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_PHY, net_buf_take_plain(&buf), &rsp);
 	if (err) {
 		return err;
 	}
@@ -1425,7 +1428,7 @@ int bt_le_set_default_phy(uint8_t all_phys, uint8_t pref_tx_phy, uint8_t pref_rx
 	cp->tx_phys = pref_tx_phy;
 	cp->rx_phys = pref_rx_phy;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DEFAULT_PHY, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DEFAULT_PHY, net_buf_take_plain(&buf), NULL);
 }
 
 int bt_le_set_phy(struct bt_conn *conn, uint8_t all_phys,
@@ -1446,7 +1449,7 @@ int bt_le_set_phy(struct bt_conn *conn, uint8_t all_phys,
 	cp->rx_phys = pref_rx_phy;
 	cp->phy_opts = phy_opts;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PHY, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PHY, net_buf_take_plain(&buf), NULL);
 }
 
 static struct bt_conn *find_pending_connect(uint8_t role, const bt_addr_le_t *peer_addr,
@@ -2223,7 +2226,7 @@ static void le_conn_param_neg_reply(uint16_t handle, uint8_t reason)
 	cp->handle = sys_cpu_to_le16(handle);
 	cp->reason = sys_cpu_to_le16(reason);
 
-	bt_hci_cmd_send(BT_HCI_OP_LE_CONN_PARAM_REQ_NEG_REPLY, buf);
+	bt_hci_cmd_send(BT_HCI_OP_LE_CONN_PARAM_REQ_NEG_REPLY, net_buf_take_plain(&buf));
 }
 
 static int le_conn_param_req_reply(uint16_t handle,
@@ -2246,7 +2249,7 @@ static int le_conn_param_req_reply(uint16_t handle,
 	cp->latency = sys_cpu_to_le16(param->latency);
 	cp->timeout = sys_cpu_to_le16(param->timeout);
 
-	return bt_hci_cmd_send(BT_HCI_OP_LE_CONN_PARAM_REQ_REPLY, buf);
+	return bt_hci_cmd_send(BT_HCI_OP_LE_CONN_PARAM_REQ_REPLY, net_buf_take_plain(&buf));
 }
 
 static void le_conn_param_req(struct net_buf *buf)
@@ -2410,7 +2413,7 @@ static int set_flow_control(void)
 	hbs->acl_mtu = sys_cpu_to_le16(CONFIG_BT_BUF_ACL_RX_SIZE);
 	hbs->acl_pkts = sys_cpu_to_le16(BT_BUF_HCI_ACL_RX_COUNT);
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_HOST_BUFFER_SIZE, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_HOST_BUFFER_SIZE, net_buf_take_plain(&buf), NULL);
 	if (err) {
 		return err;
 	}
@@ -2507,7 +2510,7 @@ int bt_unpair(uint8_t id, const bt_addr_le_t *addr)
 
 #endif /* CONFIG_BT_CONN */
 
-#if defined(CONFIG_BT_SMP) || defined(CONFIG_BT_CLASSIC)
+#if defined(CONFIG_BT_LE_ENCRYPTION) || defined(CONFIG_BT_CLASSIC)
 enum bt_security_err bt_security_err_get(uint8_t hci_err)
 {
 	switch (hci_err) {
@@ -2527,12 +2530,14 @@ enum bt_security_err bt_security_err_get(uint8_t hci_err)
 		return BT_SECURITY_ERR_UNSPECIFIED;
 	}
 }
-#endif /* defined(CONFIG_BT_SMP) || defined(CONFIG_BT_CLASSIC) */
+#endif /* defined(CONFIG_BT_LE_ENCRYPTION) || defined(CONFIG_BT_CLASSIC) */
 
-#if defined(CONFIG_BT_SMP)
+#if defined(CONFIG_BT_LE_ENCRYPTION)
 static bool update_sec_level(struct bt_conn *conn)
 {
-	if (conn->le.keys && (conn->le.keys->flags & BT_KEYS_AUTHENTICATED)) {
+	/* Keys that reach a non-paired connection, e.g. from BR/EDR, say nothing about a TAK */
+	if (!bt_conn_le_non_paired(conn) && conn->le.keys &&
+	    (conn->le.keys->flags & BT_KEYS_AUTHENTICATED)) {
 		if (conn->le.keys->flags & BT_KEYS_SC &&
 		    conn->le.keys->enc_size == BT_SMP_MAX_ENC_KEY_SIZE) {
 			conn->sec_level = BT_SECURITY_L4;
@@ -2545,9 +2550,9 @@ static bool update_sec_level(struct bt_conn *conn)
 
 	return !(conn->required_sec_level > conn->sec_level);
 }
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION */
 
-#if defined(CONFIG_BT_SMP) || defined(CONFIG_BT_CLASSIC)
+#if defined(CONFIG_BT_LE_ENCRYPTION) || defined(CONFIG_BT_CLASSIC)
 static void hci_encrypt_change(struct net_buf *buf)
 {
 	struct bt_hci_evt_encrypt_change *evt = (void *)buf->data;
@@ -2565,6 +2570,7 @@ static void hci_encrypt_change(struct net_buf *buf)
 	}
 
 	if (status) {
+		bt_conn_le_tak_enc_done(conn);
 		bt_conn_security_changed(conn, status,
 					 bt_security_err_get(status));
 		bt_conn_unref(conn);
@@ -2573,13 +2579,14 @@ static void hci_encrypt_change(struct net_buf *buf)
 
 	if (conn->encrypt == evt->encrypt) {
 		LOG_WRN("No change to encryption state (encrypt 0x%02x)", evt->encrypt);
+		bt_conn_le_tak_enc_done(conn);
 		bt_conn_unref(conn);
 		return;
 	}
 
 	conn->encrypt = evt->encrypt;
 
-#if defined(CONFIG_BT_SMP)
+#if defined(CONFIG_BT_LE_ENCRYPTION)
 	if (bt_conn_is_le(conn)) {
 		/*
 		 * we update keys properties only on successful encryption to
@@ -2589,15 +2596,20 @@ static void hci_encrypt_change(struct net_buf *buf)
 		 * update. This is done only for LE transport, for BR/EDR keys
 		 * are updated on HCI 'Link Key Notification Event'
 		 */
-		if (conn->encrypt) {
+		if (IS_ENABLED(CONFIG_BT_SMP) && conn->encrypt) {
 			bt_smp_update_keys(conn);
 		}
 
 		if (!update_sec_level(conn)) {
 			status = BT_HCI_ERR_AUTH_FAIL;
 		}
+
+		/* After the encryption state and the level are recorded: bt_conn_le_tak_set()
+		 * and bt_conn_set_security() look at the pending state first and at those second.
+		 */
+		bt_conn_le_tak_enc_done(conn);
 	}
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION */
 #if defined(CONFIG_BT_CLASSIC)
 	if (bt_conn_is_br(conn)) {
 		if (!bt_br_update_sec_level(conn)) {
@@ -2659,15 +2671,17 @@ static void hci_encrypt_key_refresh_complete(struct net_buf *buf)
 	 * updated on HCI 'Link Key Notification Event', therefore update here
 	 * only security level based on available keys and encryption state.
 	 */
-#if defined(CONFIG_BT_SMP)
+#if defined(CONFIG_BT_LE_ENCRYPTION)
 	if (bt_conn_is_le(conn)) {
-		bt_smp_update_keys(conn);
+		if (IS_ENABLED(CONFIG_BT_SMP)) {
+			bt_smp_update_keys(conn);
+		}
 
 		if (!update_sec_level(conn)) {
 			status = BT_HCI_ERR_AUTH_FAIL;
 		}
 	}
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION */
 #if defined(CONFIG_BT_CLASSIC)
 	if (bt_conn_is_br(conn)) {
 		if (!bt_br_update_sec_level(conn)) {
@@ -2696,7 +2710,7 @@ static void hci_encrypt_key_refresh_complete(struct net_buf *buf)
 
 	bt_conn_unref(conn);
 }
-#endif /* CONFIG_BT_SMP || CONFIG_BT_CLASSIC */
+#endif /* CONFIG_BT_LE_ENCRYPTION || CONFIG_BT_CLASSIC */
 
 #if defined(CONFIG_BT_REMOTE_VERSION)
 static void bt_hci_evt_read_remote_version_complete(struct net_buf *buf)
@@ -2740,7 +2754,7 @@ static void hci_hardware_error(struct net_buf *buf)
 	LOG_ERR("Hardware error, hardware code: %d", evt->hardware_code);
 }
 
-#if defined(CONFIG_BT_SMP)
+#if defined(CONFIG_BT_LE_ENCRYPTION)
 static void le_ltk_neg_reply(uint16_t handle)
 {
 	struct bt_hci_cp_le_ltk_req_neg_reply *cp;
@@ -2756,7 +2770,7 @@ static void le_ltk_neg_reply(uint16_t handle)
 	cp = net_buf_add(buf, sizeof(*cp));
 	cp->handle = sys_cpu_to_le16(handle);
 
-	bt_hci_cmd_send(BT_HCI_OP_LE_LTK_REQ_NEG_REPLY, buf);
+	bt_hci_cmd_send(BT_HCI_OP_LE_LTK_REQ_NEG_REPLY, net_buf_take_plain(&buf));
 }
 
 static void le_ltk_reply(uint16_t handle, uint8_t *ltk)
@@ -2774,7 +2788,7 @@ static void le_ltk_reply(uint16_t handle, uint8_t *ltk)
 	cp->handle = sys_cpu_to_le16(handle);
 	memcpy(cp->ltk, ltk, sizeof(cp->ltk));
 
-	bt_hci_cmd_send(BT_HCI_OP_LE_LTK_REQ_REPLY, buf);
+	bt_hci_cmd_send(BT_HCI_OP_LE_LTK_REQ_REPLY, net_buf_take_plain(&buf));
 }
 
 static void le_ltk_request(struct net_buf *buf)
@@ -2784,6 +2798,7 @@ static void le_ltk_request(struct net_buf *buf)
 	uint16_t handle;
 	uint8_t ltk[16];
 	uint64_t rand_value;
+	bool reply = false;
 	uint16_t ediv;
 
 	handle = sys_le16_to_cpu(evt->handle);
@@ -2799,7 +2814,18 @@ static void le_ltk_request(struct net_buf *buf)
 	(void)memcpy(&rand_value, evt->rand, sizeof(rand_value));
 	(void)memcpy(&ediv, evt->ediv, sizeof(ediv));
 
-	if (bt_smp_request_ltk(conn, rand_value, ediv, ltk)) {
+	if (IS_ENABLED(CONFIG_BT_TAK) && bt_conn_le_non_paired(conn)) {
+		/* Core 7.0 Vol 3 Part C 10.6.2: a TAK goes with EDIV and Rand zero */
+		if (IS_ENABLED(CONFIG_BT_PERIPHERAL) && rand_value == 0U && ediv == 0U) {
+			reply = bt_conn_le_tak_take(conn, ltk);
+		}
+	} else if (IS_ENABLED(CONFIG_BT_SMP)) {
+		reply = bt_smp_request_ltk(conn, rand_value, ediv, ltk);
+	} else {
+		/* No source of keys: the negative reply below */
+	}
+
+	if (reply) {
 		le_ltk_reply(handle, ltk);
 	} else {
 		le_ltk_neg_reply(handle);
@@ -2807,7 +2833,7 @@ static void le_ltk_request(struct net_buf *buf)
 
 	bt_conn_unref(conn);
 }
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION */
 
 static void hci_reset_complete(void)
 {
@@ -3257,10 +3283,10 @@ static const struct event_handler meta_events[] = {
 		      sizeof(struct bt_hci_evt_le_phy_update_complete)),
 #endif /* CONFIG_BT_PHY_UPDATE */
 #endif /* CONFIG_BT_CONN */
-#if defined(CONFIG_BT_SMP)
+#if defined(CONFIG_BT_LE_ENCRYPTION)
 	EVENT_HANDLER(BT_HCI_EVT_LE_LTK_REQUEST, le_ltk_request,
 		      sizeof(struct bt_hci_evt_le_ltk_request)),
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION */
 #if defined(CONFIG_BT_EXT_ADV)
 #if defined(CONFIG_BT_BROADCASTER)
 	EVENT_HANDLER(BT_HCI_EVT_LE_ADV_SET_TERMINATED, bt_hci_le_adv_set_terminated,
@@ -3487,13 +3513,13 @@ static const struct event_handler normal_events[] = {
 	EVENT_HANDLER(BT_HCI_EVT_DISCONN_COMPLETE, hci_disconn_complete,
 		      sizeof(struct bt_hci_evt_disconn_complete)),
 #endif /* CONFIG_BT_CONN */
-#if defined(CONFIG_BT_SMP) || defined(CONFIG_BT_CLASSIC)
+#if defined(CONFIG_BT_LE_ENCRYPTION) || defined(CONFIG_BT_CLASSIC)
 	EVENT_HANDLER(BT_HCI_EVT_ENCRYPT_CHANGE, hci_encrypt_change,
 		      sizeof(struct bt_hci_evt_encrypt_change)),
 	EVENT_HANDLER(BT_HCI_EVT_ENCRYPT_KEY_REFRESH_COMPLETE,
 		      hci_encrypt_key_refresh_complete,
 		      sizeof(struct bt_hci_evt_encrypt_key_refresh_complete)),
-#endif /* CONFIG_BT_SMP || CONFIG_BT_CLASSIC */
+#endif /* CONFIG_BT_LE_ENCRYPTION || CONFIG_BT_CLASSIC */
 #if defined(CONFIG_BT_REMOTE_VERSION)
 	EVENT_HANDLER(BT_HCI_EVT_REMOTE_VERSION_INFO,
 		      bt_hci_evt_read_remote_version_complete,
@@ -3776,7 +3802,7 @@ static int le_set_host_feature(uint8_t bit_number, uint8_t bit_value)
 	cp->bit_number = bit_number;
 	cp->bit_value = bit_value;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_HOST_FEATURE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_HOST_FEATURE, net_buf_take_plain(&buf), NULL);
 }
 
 static void read_supported_commands_complete(struct net_buf *buf)
@@ -3872,7 +3898,8 @@ __maybe_unused static int set_conn_accept_timeout(uint16_t timeout)
 	cp = net_buf_add(buf, sizeof(*cp));
 	cp->conn_accept_timeout = sys_cpu_to_le16(timeout);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_WRITE_CONN_ACCEPT_TIMEOUT, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_WRITE_CONN_ACCEPT_TIMEOUT, net_buf_take_plain(&buf),
+				    NULL);
 }
 
 static int common_init(void)
@@ -4040,7 +4067,7 @@ static int le_set_event_mask(void)
 		}
 	}
 
-	if (IS_ENABLED(CONFIG_BT_SMP) &&
+	if (IS_ENABLED(CONFIG_BT_LE_ENCRYPTION) &&
 	    BT_FEAT_LE_ENCR(bt_dev.le.features)) {
 		mask |= BT_EVT_MASK_LE_LTK_REQUEST;
 	}
@@ -4119,7 +4146,7 @@ static int le_set_event_mask(void)
 	}
 
 	sys_put_le64(mask, cp_mask->events);
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_EVENT_MASK, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_EVENT_MASK, net_buf_take_plain(&buf), NULL);
 }
 
 static int le_init_iso(void)
@@ -4249,8 +4276,8 @@ static int le_init(void)
 		/* Explicitly enable LE for dual-mode controllers */
 		cp_le->le = 0x01;
 		cp_le->simul = 0x00;
-		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_WRITE_LE_HOST_SUPP, buf,
-					   NULL);
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_WRITE_LE_HOST_SUPP,
+					   net_buf_take_plain(&buf), NULL);
 		if (err) {
 			return err;
 		}
@@ -4290,7 +4317,7 @@ static int le_init(void)
 		cp->max_tx_time = sys_cpu_to_le16(tx_time);
 
 		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_WRITE_DEFAULT_DATA_LEN,
-					   buf, NULL);
+					   net_buf_take_plain(&buf), NULL);
 		if (err) {
 			return err;
 		}
@@ -4308,7 +4335,7 @@ static int le_init(void)
 
 		cp = net_buf_add(buf, sizeof(*cp));
 		cp->rpa_timeout = sys_cpu_to_le16(bt_dev.rpa_timeout);
-		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_RPA_TIMEOUT, buf,
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_RPA_TIMEOUT, net_buf_take_plain(&buf),
 					   NULL);
 		if (err) {
 			return err;
@@ -4451,14 +4478,14 @@ static int set_event_mask(void)
 		mask |= BT_EVT_MASK_REMOTE_VERSION_INFO;
 	}
 
-	if ((IS_ENABLED(CONFIG_BT_SMP) && BT_FEAT_LE_ENCR(bt_dev.le.features)) ||
+	if ((IS_ENABLED(CONFIG_BT_LE_ENCRYPTION) && BT_FEAT_LE_ENCR(bt_dev.le.features)) ||
 	    (IS_ENABLED(CONFIG_BT_CLASSIC) && BT_FEAT_BREDR(bt_dev.features))) {
 		mask |= BT_EVT_MASK_ENCRYPT_CHANGE;
 		mask |= BT_EVT_MASK_ENCRYPT_KEY_REFRESH_COMPLETE;
 	}
 
 	sys_put_le64(mask, ev->events);
-	return bt_hci_cmd_send_sync(BT_HCI_OP_SET_EVENT_MASK, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_SET_EVENT_MASK, net_buf_take_plain(&buf), NULL);
 }
 
 const char *bt_hci_get_ver_str(uint8_t core_version)
@@ -4665,7 +4692,7 @@ static int hci_vs_write_bd_addr(bt_addr_t *bdaddr)
 	cp = net_buf_add(buf, sizeof(*cp));
 	bt_addr_copy(&cp->bdaddr, bdaddr);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_VS_WRITE_BD_ADDR, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_VS_WRITE_BD_ADDR, net_buf_take_plain(&buf), NULL);
 }
 #endif /* CONFIG_BT_HCI_VS */
 
@@ -5534,7 +5561,7 @@ int bt_le_filter_accept_list_add(const bt_addr_le_t *addr)
 	cp = net_buf_add(buf, sizeof(*cp));
 	bt_addr_le_copy(&cp->addr, addr);
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_ADD_DEV_TO_FAL, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_ADD_DEV_TO_FAL, net_buf_take_plain(&buf), NULL);
 	if (err) {
 		LOG_ERR("Failed to add device to filter accept list");
 
@@ -5566,7 +5593,7 @@ int bt_le_filter_accept_list_remove(const bt_addr_le_t *addr)
 	cp = net_buf_add(buf, sizeof(*cp));
 	bt_addr_le_copy(&cp->addr, addr);
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_REM_DEV_FROM_FAL, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_REM_DEV_FROM_FAL, net_buf_take_plain(&buf), NULL);
 	if (err) {
 		LOG_ERR("Failed to remove device from filter accept list");
 		return err;
@@ -5623,7 +5650,7 @@ int bt_le_set_chan_map(uint8_t chan_map[5])
 	cp->ch_map[4] = chan_map[4] & BIT_MASK(5);
 
 	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_HOST_CHAN_CLASSIF,
-				    buf, NULL);
+				    net_buf_take_plain(&buf), NULL);
 }
 
 #if defined(CONFIG_BT_RPA_TIMEOUT_DYNAMIC)
@@ -5666,7 +5693,7 @@ int bt_configure_data_path(uint8_t dir, uint8_t id, uint8_t vs_config_len,
 		(void)memcpy(cp->vs_config, vs_config, vs_config_len);
 	}
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_CONFIGURE_DATA_PATH, buf, &rsp);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_CONFIGURE_DATA_PATH, net_buf_take_plain(&buf), &rsp);
 	if (err) {
 		return err;
 	}

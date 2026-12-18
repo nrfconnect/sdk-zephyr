@@ -3369,6 +3369,25 @@ uint8_t bt_gatt_check_perm(struct bt_conn *conn, const struct bt_gatt_attr *attr
 
 	if (mask &
 	    (BT_GATT_PERM_ENCRYPT_MASK | BT_GATT_PERM_AUTHEN_MASK | BT_GATT_PERM_LESC_MASK)) {
+		/* Core 7.0 Vol 3 Part C 10.3.3: a TAK meets a requirement only where the profile
+		 * permits it.
+		 */
+		if (bt_conn_le_non_paired(conn)) {
+			if (!bt_conn_le_tak_encrypted(conn)) {
+				return BT_ATT_ERR_INSUFFICIENT_ENCRYPTION;
+			}
+
+			if ((attr->perm & BT_GATT_PERM_TAK) != 0U) {
+				return 0;
+			}
+
+			if ((mask & (BT_GATT_PERM_AUTHEN_MASK | BT_GATT_PERM_LESC_MASK)) != 0U) {
+				return BT_ATT_ERR_AUTHENTICATION;
+			}
+
+			return BT_ATT_ERR_INSUFFICIENT_ENCRYPTION;
+		}
+
 #if defined(CONFIG_BT_SMP)
 		if (!conn->encrypt) {
 			if (bt_conn_ltk_present(conn)) {
@@ -5276,12 +5295,11 @@ int bt_gatt_write_without_response_cb(struct bt_conn *conn, uint16_t handle,
 #endif
 
 	if (sign) {
-		buf = bt_att_create_pdu(conn, BT_ATT_OP_SIGNED_WRITE_CMD,
-					sizeof(*cmd) + length + 12);
-	} else {
-		buf = bt_att_create_pdu(conn, BT_ATT_OP_WRITE_CMD,
-					sizeof(*cmd) + length);
+		/* Data signing was removed in Core Specification 6.3 */
+		return -ENOTSUP;
 	}
+
+	buf = bt_att_create_pdu(conn, BT_ATT_OP_WRITE_CMD, sizeof(*cmd) + length);
 	if (!buf) {
 		return -ENOMEM;
 	}
