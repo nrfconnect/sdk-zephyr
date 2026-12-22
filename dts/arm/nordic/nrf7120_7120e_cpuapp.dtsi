@@ -47,8 +47,12 @@ nvic: &cpuapp_nvic {};
 };
 
 #ifndef USE_NON_SECURE_ADDRESS_MAP
+/*
+ * In the nRF Connect SDK the CRACEN is used by the PSA Crypto driver (nrf_security),
+ * which provides the entropy source (psa_rng), so the nrfx based `rng` must not use it.
+ */
 &cracen {
-	status = "okay";
+	status = "reserved";
 
 	rng: rng {
 		compatible = "nordic,nrf-cracen-ctrdrbg";
