@@ -134,15 +134,19 @@ if BT_HCI_HOST
 rsource "../mesh/Kconfig"
 rsource "../audio/Kconfig"
 
+# The HCI device lists adv-report-chan-idx in its bt-hci-ext devicetree property
+BT_DT_HCI_EXT_ADV_REPORT_CHAN_IDX := \
+	$(dt_node_array_prop_has_val,$(dt_chosen_path,$(ZEPHYR_BT_HCI)),bt-hci-ext,adv-report-chan-idx)
+
 config BT_BUF_EVT_DISCARDABLE_SIZE
 	int "Maximum supported discardable HCI Event buffer length"
-	range 44 $(UINT8_MAX) if !BT_EXT_ADV && BT_HCI_ADV_REPORT_CHAN_IDX
+	range 44 $(UINT8_MAX) if !BT_EXT_ADV && $(BT_DT_HCI_EXT_ADV_REPORT_CHAN_IDX)
 	range 43 $(UINT8_MAX) if !BT_EXT_ADV
 	range 58 $(UINT8_MAX) if BT_EXT_ADV
 	# LE Extended Advertising Report event
 	default $(UINT8_MAX) if BT_CLASSIC
 	# Le Advertising Report event
-	default 44 if !BT_EXT_ADV && BT_HCI_ADV_REPORT_CHAN_IDX
+	default 44 if !BT_EXT_ADV && $(BT_DT_HCI_EXT_ADV_REPORT_CHAN_IDX)
 	default 43 if !BT_EXT_ADV
 	default 58 if BT_EXT_ADV && BT_MESH
 	default BT_BUF_EVT_RX_SIZE if BT_EXT_ADV
@@ -445,6 +449,62 @@ endchoice # BT_AUTO_PHY_CENTRAL
 
 endif # BT_PHY_UPDATE
 
+if BT_FRAME_SPACE_UPDATE
+
+config BT_AUTO_FRAME_SPACE_UPDATE
+	bool
+	default y if (BT_AUTO_FRAME_SPACE_UPDATE_CENTRAL || \
+		BT_AUTO_FRAME_SPACE_UPDATE_PERIPHERAL) && \
+		(BT_AUTO_FRAME_SPACE_UPDATE_1M || BT_AUTO_FRAME_SPACE_UPDATE_2M || \
+		BT_AUTO_FRAME_SPACE_UPDATE_CODED)
+
+config BT_AUTO_FRAME_SPACE_UPDATE_CENTRAL
+	bool "Auto-initiate Frame Space Update in the central role"
+	depends on BT_CENTRAL
+	default y
+	help
+	  Request the lowest supported ACL inter-frame spacing on connections where the
+	  local device is the central. Takes effect for the PHYs enabled by
+	  BT_AUTO_FRAME_SPACE_UPDATE_1M, BT_AUTO_FRAME_SPACE_UPDATE_2M and
+	  BT_AUTO_FRAME_SPACE_UPDATE_CODED.
+
+config BT_AUTO_FRAME_SPACE_UPDATE_PERIPHERAL
+	bool "Auto-initiate Frame Space Update in the peripheral role"
+	depends on BT_PERIPHERAL
+	help
+	  Request the lowest supported ACL inter-frame spacing on connections where the
+	  local device is the peripheral. Takes effect for the PHYs enabled by
+	  BT_AUTO_FRAME_SPACE_UPDATE_1M, BT_AUTO_FRAME_SPACE_UPDATE_2M and
+	  BT_AUTO_FRAME_SPACE_UPDATE_CODED.
+
+config BT_AUTO_FRAME_SPACE_UPDATE_1M
+	bool "Auto-initiate Frame Space Update on 1M PHY"
+	help
+	  Request the lowest supported ACL inter-frame spacing for the 1M PHY on
+	  connection establishment. All selected PHYs share one request, so the resulting
+	  spacing is the highest of their individual minimums and may exceed what a
+	  single PHY would give.
+
+config BT_AUTO_FRAME_SPACE_UPDATE_2M
+	bool "Auto-initiate Frame Space Update on 2M PHY"
+	help
+	  Request the lowest supported ACL inter-frame spacing for the 2M PHY on
+	  connection establishment. Ignored if the local Controller does not support
+	  the 2M PHY. All selected PHYs share one request, so the resulting spacing is
+	  the highest of their individual minimums and may exceed what a single PHY
+	  would give.
+
+config BT_AUTO_FRAME_SPACE_UPDATE_CODED
+	bool "Auto-initiate Frame Space Update on Coded PHY"
+	help
+	  Request the lowest supported ACL inter-frame spacing for the Coded PHY on
+	  connection establishment. Ignored if the local Controller does not support
+	  the Coded PHY. All selected PHYs share one request, so the resulting spacing
+	  is the highest of their individual minimums and may exceed what a single PHY
+	  would give.
+
+endif # BT_FRAME_SPACE_UPDATE
+
 config BT_USER_DATA_LEN_UPDATE
 	bool "User control of Data Length Update Procedure"
 	depends on BT_DATA_LEN_UPDATE
@@ -479,8 +539,15 @@ config BT_REMOTE_INFO
 	  established and the application will be notified when this information
 	  is available through the remote_info_available connection callback.
 
+config BT_LE_ENCRYPTION
+	bool
+	help
+	  Encryption of LE connections and the connection security level. Selected by the
+	  options that can provide a key.
+
 config BT_SMP
 	bool "Security Manager Protocol support"
+	select BT_LE_ENCRYPTION
 	select BT_CRYPTO
 	select BT_RPA
 	select BT_ECC if !BT_SMP_OOB_LEGACY_PAIR_ONLY
@@ -512,13 +579,6 @@ config BT_PASSKEY_KEYPRESS
 	help
 	  Enable support for receiving and sending Keypress Notifications during
 	  Passkey Entry during pairing.
-
-config BT_SIGNING
-	bool "Data signing support [DEPRECATED]"
-	select DEPRECATED
-	help
-	  This option enables data signing which is used for transferring
-	  authenticated data in an unencrypted connection.
 
 config BT_SMP_APP_PAIRING_ACCEPT
 	bool "Accept or reject pairing initiative"
@@ -585,8 +645,8 @@ config BT_SMP_DERIVE_LTK
 	  Derivation (Core Specification 6.3, Vol 3, Part H, Section 2.4.2.5).
 
 	  Disabling this refuses that procedure as a whole rather than only the
-	  LTK: the IRK, the identity address and the CSRK are not distributed
-	  over BR/EDR either, so RPAs from a peer bonded only over BR/EDR can
+	  LTK: the IRK and the identity address are not distributed over BR/EDR
+	  either, so RPAs from a peer bonded only over BR/EDR can
 	  no longer be resolved. That is intended, because the identity
 	  information on its own already creates an LE bond entry. The BR/EDR
 	  Security Manager fixed channel is also left out of the L2CAP
@@ -793,9 +853,20 @@ config BT_SMP_MIN_ENC_KEY_SIZE
 
 endif # BT_SMP
 
+config BT_TAK
+	bool "Transient Application Key (TAK) encryption [EXPERIMENTAL]"
+	select BT_LE_ENCRYPTION
+	select EXPERIMENTAL
+	help
+	  Support for the non-paired security model, LE security mode 4 level 2:
+	  the application authenticates the peer with a protocol of its own and
+	  supplies the key that encrypts the connection, without pairing or
+	  bonding. See bt_conn_le_non_paired_set() and bt_conn_le_tak_set().
+
 rsource "Kconfig.l2cap"
 rsource "Kconfig.gatt"
 rsource "../services/Kconfig"
+rsource "../profiles/Kconfig"
 
 config BT_MAX_PAIRED
 	int "Maximum number of paired devices"
@@ -949,7 +1020,6 @@ config BT_BACKGROUND_SCAN_INTERVAL
 	int "Scan interval used for background scanning in 0.625 ms units"
 	default 2048
 	range 4 16384
-
 config BT_BACKGROUND_SCAN_WINDOW
 	int "Scan window used for background scanning in 0.625 ms units"
 	default 18
@@ -957,10 +1027,13 @@ config BT_BACKGROUND_SCAN_WINDOW
 
 config BT_HCI_ADV_REPORT_CHAN_IDX
 	bool "Channel index in scan receive information"
-	depends on BT_LL_SOFTDEVICE if HAS_BT_CTLR
+	default y if $(BT_DT_HCI_EXT_ADV_REPORT_CHAN_IDX)
 	help
 	  When enabled, the bt_le_scan_recv_info parameter in the scan callback
-	  will provide the channel index the advertising PDU was received on.
+	  provides the primary advertising channel index of received legacy
+	  advertising PDUs. The Controller reports it when the HCI device lists
+	  adv-report-chan-idx in its bt-hci-ext devicetree property. The channel
+	  index is UINT8_MAX otherwise, and for extended advertising PDUs.
 
 config BT_EXT_SCAN_BUF_SIZE
 	int "Maximum advertisement report size"
@@ -1165,7 +1238,7 @@ config BT_ECC
 	select PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_IMPORT
 	select PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_EXPORT
 	select PSA_WANT_ECC_SECP_R1_256
-	imply MBEDTLS_PSA_P256M_DRIVER_ENABLED if MBEDTLS_PSA_CRYPTO_C
+	imply MBEDTLS_PSA_P256M_DRIVER_ENABLED if PSA_CRYPTO_PROVIDER_MBEDTLS
 	help
 	  If this option is set, internal APIs will be available to perform ECDH operations through
 	  the long work queue (or system work queue). The operations are used e.g. by LE Secure

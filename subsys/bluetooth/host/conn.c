@@ -98,6 +98,44 @@ static void tx_complete_work(struct k_work *work);
 
 void bt_tx_irq_raise(void);
 
+#if defined(CONFIG_BT_TAK)
+/* Protects the key that bt_conn_le_tak_set() stored (bt_conn.le.tak, BT_CONN_LE_TAK_PRESENT) and
+ * the state of an encryption with a TAK (BT_CONN_LE_TAK_ENC_CLAIMED, BT_CONN_LE_TAK_ENC_PENDING):
+ * the application sets them, hci_encrypt_change(), le_ltk_request() and the disconnection end
+ * them.
+ */
+static struct k_spinlock tak_lock;
+
+void bt_conn_le_tak_enc_done(struct bt_conn *conn)
+{
+	k_spinlock_key_t key = k_spin_lock(&tak_lock);
+
+	atomic_clear_bit(conn->flags, BT_CONN_LE_TAK_ENC_CLAIMED);
+	atomic_clear_bit(conn->flags, BT_CONN_LE_TAK_ENC_PENDING);
+
+	k_spin_unlock(&tak_lock, key);
+}
+#endif /* CONFIG_BT_TAK */
+
+#if defined(CONFIG_BT_TAK) && defined(CONFIG_BT_PERIPHERAL)
+/* Forget a key that bt_conn_le_tak_set() stored for the Central to use. */
+static void tak_discard(struct bt_conn *conn)
+{
+	k_spinlock_key_t key = k_spin_lock(&tak_lock);
+
+	if (atomic_test_and_clear_bit(conn->flags, BT_CONN_LE_TAK_PRESENT)) {
+		(void)memset(conn->le.tak, 0, sizeof(conn->le.tak));
+	}
+
+	k_spin_unlock(&tak_lock, key);
+}
+#else
+static void tak_discard(struct bt_conn *conn)
+{
+	ARG_UNUSED(conn);
+}
+#endif /* CONFIG_BT_TAK && CONFIG_BT_PERIPHERAL */
+
 /* Group Connected BT_CONN only in this */
 #if defined(CONFIG_BT_CONN)
 static void notify_recycled_conn_slot(void);
@@ -1348,6 +1386,11 @@ void bt_conn_set_state(struct bt_conn *conn, bt_conn_state_t state)
 
 		break;
 	case BT_CONN_DISCONNECTED:
+		if (bt_conn_is_le(conn)) {
+			tak_discard(conn);
+			bt_conn_le_tak_enc_done(conn);
+		}
+
 		/* The flag is not to carry over to the next connection on this
 		 * object, which is not always zeroed first: a central CIS keeps
 		 * its object.
@@ -1458,11 +1501,12 @@ void bt_conn_set_state(struct bt_conn *conn, bt_conn_state_t state)
 		 * Timer is needed only for LE. For other link types controller
 		 * will handle connection timeout.
 		 */
-		if (IS_ENABLED(CONFIG_BT_CENTRAL) && bt_conn_is_le(conn) &&
-		    bt_dev.create_param.timeout != 0) {
+#if defined(CONFIG_BT_CENTRAL)
+		if (bt_conn_is_le(conn) && bt_dev.create_param.timeout != 0U) {
 			bt_work_schedule(&conn->deferred_work,
 					 K_MSEC(10 * bt_dev.create_param.timeout));
 		}
+#endif /* CONFIG_BT_CENTRAL */
 
 		break;
 	case BT_CONN_DISCONNECTING:
@@ -1914,6 +1958,55 @@ static int do_phy_update(struct bt_conn *conn)
 	return bt_le_set_phy(conn, 0U, pref, pref, BT_HCI_LE_PHY_CODED_ANY);
 }
 
+/* Default T_IFS; any value up to it is acceptable. */
+#define AUTO_FRAME_SPACE_MAX_US 150U
+
+static int do_frame_space_update(struct bt_conn *conn)
+{
+	struct bt_conn_le_frame_space_update_param param = {
+		.spacing_types = BT_CONN_LE_FRAME_SPACE_TYPES_MASK_ACL_IFS,
+		.frame_space_min = 0U,
+		.frame_space_max = AUTO_FRAME_SPACE_MAX_US,
+	};
+	/* Peer features may not be exchanged yet when the auto procedures run. */
+	const bool peer_known = atomic_test_bit(conn->flags, BT_CONN_LE_FEATURES_EXCHANGED);
+
+	if ((conn->role == BT_HCI_ROLE_CENTRAL &&
+	     !IS_ENABLED(CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_CENTRAL)) ||
+	    (conn->role == BT_HCI_ROLE_PERIPHERAL &&
+	     !IS_ENABLED(CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_PERIPHERAL))) {
+		return 0;
+	}
+
+	if (!IS_ENABLED(CONFIG_BT_FRAME_SPACE_UPDATE) ||
+	    !BT_FEAT_LE_FRAME_SPACE_UPDATE_SET(bt_dev.le.features)) {
+		LOG_WRN("Frame Space Update not supported");
+		return 0;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_1M)) {
+		param.phys |= BT_HCI_LE_FRAME_SPACE_UPDATE_PHY_1M_MASK;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_2M) &&
+	    BT_FEAT_LE_PHY_2M(bt_dev.le.features) &&
+	    (!peer_known || BT_FEAT_LE_PHY_2M(conn->le.features))) {
+		param.phys |= BT_HCI_LE_FRAME_SPACE_UPDATE_PHY_2M_MASK;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_CODED) &&
+	    BT_FEAT_LE_PHY_CODED(bt_dev.le.features) &&
+	    (!peer_known || BT_FEAT_LE_PHY_CODED(conn->le.features))) {
+		param.phys |= BT_HCI_LE_FRAME_SPACE_UPDATE_PHY_CODED_MASK;
+	}
+
+	if (param.phys == 0U) {
+		return 0;
+	}
+
+	return bt_conn_le_frame_space_update(conn, &param);
+}
+
 static bool can_initiate_feature_exchange(struct bt_conn *conn)
 {
 	/* Spec says both central and peripheral can send the command. However,
@@ -1991,6 +2084,18 @@ static void perform_auto_initiated_procedures(struct bt_conn *conn, void *unused
 		}
 	}
 
+	if (IS_ENABLED(CONFIG_BT_AUTO_FRAME_SPACE_UPDATE)) {
+		err = do_frame_space_update(conn);
+		if (err != 0) {
+			/* Expected if the peer does not support Frame Space Update. */
+			LOG_WRN("Failed LE Frame Space Update (%d)", err);
+		}
+
+		if (conn->state != BT_CONN_CONNECTED) {
+			return;
+		}
+	}
+
 	/* Data length should be automatically updated to the maximum by the
 	 * controller. Not updating it is a quirk and this is the workaround.
 	 */
@@ -2014,6 +2119,7 @@ static void perform_auto_initiated_procedures(struct bt_conn *conn, void *unused
  * - read remote features
  * - read remote version
  * - update PHY
+ * - update frame space
  * - update data length
  */
 static void auto_initiated_procedures(struct k_work *unused)
@@ -2700,6 +2806,9 @@ void bt_conn_identity_resolved(struct bt_conn *conn)
 	}
 }
 
+#endif /* CONFIG_BT_SMP */
+
+#if defined(CONFIG_BT_LE_ENCRYPTION)
 int bt_conn_le_start_encryption(struct bt_conn *conn, uint8_t rand[8],
 				uint8_t ediv[2], const uint8_t *ltk, size_t len)
 {
@@ -2725,11 +2834,169 @@ int bt_conn_le_start_encryption(struct bt_conn *conn, uint8_t rand[8],
 		(void)memset(cp->ltk + len, 0, sizeof(cp->ltk) - len);
 	}
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_START_ENCRYPTION, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_START_ENCRYPTION, net_buf_take_plain(&buf), NULL);
 }
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION */
 
-#if defined(CONFIG_BT_SMP) || defined(CONFIG_BT_CLASSIC)
+#if defined(CONFIG_BT_TAK)
+int bt_conn_le_non_paired_set(struct bt_conn *conn)
+{
+	int err = 0;
+
+	if (!bt_conn_is_le(conn)) {
+		return -EINVAL;
+	}
+
+	/* A Pairing Request or a disconnection handled between the checks and the flag would
+	 * leave SMP half way, or the flag on a connection that is gone.
+	 */
+	k_sched_lock();
+
+	/* Core 7.0 Vol 3 Part C 10.6.2: not with a bonded peer, and SMP has to be out of use on the
+	 * connection from here on.
+	 */
+	if (conn->state != BT_CONN_CONNECTED) {
+		err = -ENOTCONN;
+	} else if (bt_conn_le_non_paired(conn)) {
+		/* Nothing to do */
+	} else if (conn->encrypt != 0U || conn->le.keys != NULL ||
+		   conn->required_sec_level > conn->sec_level ||
+		   bt_le_bond_exists(conn->id, &conn->le.dst)) {
+		err = -EPERM;
+	} else {
+		atomic_set_bit(conn->flags, BT_CONN_LE_NON_PAIRED);
+	}
+
+	k_sched_unlock();
+
+	return err;
+}
+
+#if defined(CONFIG_BT_PERIPHERAL)
+bool bt_conn_le_tak_take(struct bt_conn *conn, uint8_t ltk[BT_CONN_LE_TAK_SIZE])
+{
+	k_spinlock_key_t key = k_spin_lock(&tak_lock);
+	bool is_present = atomic_test_and_clear_bit(conn->flags, BT_CONN_LE_TAK_PRESENT);
+
+	if (is_present) {
+		(void)memcpy(ltk, conn->le.tak, sizeof(conn->le.tak));
+		(void)memset(conn->le.tak, 0, sizeof(conn->le.tak));
+
+		/* No further key until the Encryption Change event (hci_encrypt_change()), which
+		 * a request that needs encryption may wait for, see bt_conn_set_security().
+		 */
+		atomic_set_bit(conn->flags, BT_CONN_LE_TAK_ENC_CLAIMED);
+		atomic_set_bit(conn->flags, BT_CONN_LE_TAK_ENC_PENDING);
+	}
+
+	k_spin_unlock(&tak_lock, key);
+
+	return is_present;
+}
+
+int bt_conn_le_tak_store(struct bt_conn *conn, const uint8_t tak[BT_CONN_LE_TAK_SIZE])
+{
+	k_spinlock_key_t key = k_spin_lock(&tak_lock);
+	int err = 0;
+
+	/* Checked under the lock: tak_discard() runs after the state has changed, and
+	 * bt_conn_le_tak_take() sets the flag under it. hci_encrypt_change() records the
+	 * encryption before it clears the flag, hence the order of the last two.
+	 */
+	if (conn->state != BT_CONN_CONNECTED) {
+		err = -ENOTCONN;
+	} else if (atomic_test_bit(conn->flags, BT_CONN_LE_TAK_ENC_CLAIMED)) {
+		err = -EBUSY;
+	} else if (conn->encrypt != 0U) {
+		err = -EALREADY;
+	} else {
+		(void)memcpy(conn->le.tak, tak, sizeof(conn->le.tak));
+		atomic_set_bit(conn->flags, BT_CONN_LE_TAK_PRESENT);
+	}
+
+	k_spin_unlock(&tak_lock, key);
+
+	return err;
+}
+#endif /* CONFIG_BT_PERIPHERAL */
+
+static int tak_start_encryption(struct bt_conn *conn, const uint8_t tak[BT_CONN_LE_TAK_SIZE])
+{
+	uint8_t rand_value[8] = { 0 };
+	uint8_t ediv[2] = { 0 };
+	k_spinlock_key_t key;
+	int err;
+
+	if (atomic_test_and_set_bit(conn->flags, BT_CONN_LE_TAK_ENC_CLAIMED)) {
+		return -EBUSY;
+	}
+
+	/* hci_encrypt_change() records the encryption before it clears the flag, so a link that
+	 * an earlier key encrypted in the meantime shows here.
+	 */
+	if (conn->encrypt != 0U) {
+		err = -EALREADY;
+	} else {
+		err = bt_conn_le_start_encryption(conn, rand_value, ediv, tak, BT_CONN_LE_TAK_SIZE);
+	}
+
+	if (err != 0) {
+		atomic_clear_bit(conn->flags, BT_CONN_LE_TAK_ENC_CLAIMED);
+
+		return err;
+	}
+
+	/* From here on a request that needs encryption may wait for this one, see
+	 * bt_conn_set_security(): the Controller has taken the command, so an Encryption Change
+	 * event will end the wait. Unless hci_encrypt_change() has seen it already.
+	 */
+	key = k_spin_lock(&tak_lock);
+
+	if (atomic_test_bit(conn->flags, BT_CONN_LE_TAK_ENC_CLAIMED)) {
+		atomic_set_bit(conn->flags, BT_CONN_LE_TAK_ENC_PENDING);
+	}
+
+	k_spin_unlock(&tak_lock, key);
+
+	return 0;
+}
+
+int bt_conn_le_tak_set(struct bt_conn *conn, const uint8_t tak[BT_CONN_LE_TAK_SIZE])
+{
+	/* All zeros is a buffer that no key derivation wrote to, and the key of opportunistic
+	 * encryption (Core 7.0 Vol 6 Part B 5.1.3.1.3).
+	 */
+	static const uint8_t zero_tak[BT_CONN_LE_TAK_SIZE];
+
+	if (!bt_conn_is_le(conn) || util_memeq(tak, zero_tak, sizeof(zero_tak))) {
+		return -EINVAL;
+	}
+
+	if (conn->state != BT_CONN_CONNECTED) {
+		return -ENOTCONN;
+	}
+
+	if (!bt_conn_le_non_paired(conn)) {
+		return -EPERM;
+	}
+
+	if (conn->encrypt != 0U) {
+		return -EALREADY;
+	}
+
+	if (!BT_FEAT_LE_ENCR(bt_dev.le.features)) {
+		return -ENOTSUP;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_PERIPHERAL) && conn->role == BT_HCI_ROLE_PERIPHERAL) {
+		return bt_conn_le_tak_store(conn, tak);
+	}
+
+	return tak_start_encryption(conn, tak);
+}
+#endif /* CONFIG_BT_TAK */
+
+#if defined(CONFIG_BT_LE_ENCRYPTION) || defined(CONFIG_BT_CLASSIC)
 uint8_t bt_conn_enc_key_size(const struct bt_conn *conn)
 {
 	if (!bt_conn_is_le(conn) && !bt_conn_is_br(conn)) {
@@ -2746,6 +3013,10 @@ uint8_t bt_conn_enc_key_size(const struct bt_conn *conn)
 		return conn->br.link_key ? conn->br.link_key->enc_key_size : 0;
 	}
 #endif /* CONFIG_BT_CLASSIC */
+
+	if (bt_conn_le_tak_encrypted(conn)) {
+		return BT_CONN_LE_TAK_SIZE;
+	}
 
 	if (IS_ENABLED(CONFIG_BT_SMP)) {
 		return conn->le.keys ? conn->le.keys->enc_size : 0;
@@ -2835,6 +3106,24 @@ int bt_conn_set_security(struct bt_conn *conn, bt_security_t sec)
 	force_pair = sec & BT_SECURITY_FORCE_PAIR;
 	sec &= ~BT_SECURITY_FORCE_PAIR;
 
+	/* Core 7.0 Vol 3 Part C 10.3.4: no pairing, and bt_conn_le_tak_set() puts a TAK to use as
+	 * soon as it gets one, so there is nothing to start. A request for encryption waits
+	 * for one that is in progress, as it does for a pairing.
+	 */
+	if (bt_conn_le_non_paired(conn)) {
+		/* Read before the level: hci_encrypt_change() raises the level first and ends
+		 * the pending state second.
+		 */
+		bool is_pending = atomic_test_bit(conn->flags, BT_CONN_LE_TAK_ENC_PENDING);
+
+		if (!force_pair &&
+		    ((is_pending && sec <= BT_SECURITY_L2) || conn->sec_level >= sec)) {
+			return 0;
+		}
+
+		return -EPERM;
+	}
+
 	if (IS_ENABLED(CONFIG_BT_SMP_SC_ONLY)) {
 		sec = BT_SECURITY_L4;
 	}
@@ -2882,7 +3171,7 @@ bt_security_t bt_conn_get_security(const struct bt_conn *conn)
 {
 	return BT_SECURITY_L1;
 }
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION || CONFIG_BT_CLASSIC */
 
 #if defined(CONFIG_BT_CONN_DYNAMIC_CALLBACKS)
 
@@ -2943,10 +3232,10 @@ struct bt_conn *bt_conn_add_le(uint8_t id, const bt_addr_le_t *peer)
 
 	conn->id = id;
 	bt_addr_le_copy(&conn->le.dst, peer);
-#if defined(CONFIG_BT_SMP)
+#if defined(CONFIG_BT_LE_ENCRYPTION)
 	conn->sec_level = BT_SECURITY_L1;
 	conn->required_sec_level = BT_SECURITY_L1;
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION */
 	conn->type = BT_CONN_TYPE_LE;
 	conn->tx_data_pull = l2cap_data_pull;
 	conn->get_and_clear_cb = acl_get_and_clear_cb;
@@ -3114,11 +3403,11 @@ int bt_conn_get_info(const struct bt_conn *conn, struct bt_conn_info *info)
 	info->state = conn_internal_to_public_state(conn->state);
 	info->security.flags = 0;
 	info->security.level = bt_conn_get_security(conn);
-#if defined(CONFIG_BT_SMP) || defined(CONFIG_BT_CLASSIC)
+#if defined(CONFIG_BT_LE_ENCRYPTION) || defined(CONFIG_BT_CLASSIC)
 	info->security.enc_key_size = bt_conn_enc_key_size(conn);
 #else
 	info->security.enc_key_size = 0;
-#endif /* CONFIG_BT_SMP || CONFIG_BT_CLASSIC */
+#endif /* CONFIG_BT_LE_ENCRYPTION || CONFIG_BT_CLASSIC */
 
 	switch (conn->type) {
 	case BT_CONN_TYPE_LE:
@@ -3151,6 +3440,9 @@ int bt_conn_get_info(const struct bt_conn *conn, struct bt_conn_info *info)
 		}
 		if (conn->le.keys && (conn->le.keys->flags & BT_KEYS_OOB)) {
 			info->security.flags |= BT_SECURITY_FLAG_OOB;
+		}
+		if (bt_conn_le_tak_encrypted(conn)) {
+			info->security.flags |= BT_SECURITY_FLAG_TAK;
 		}
 		return 0;
 #if defined(CONFIG_BT_CLASSIC)
@@ -3255,7 +3547,7 @@ static int bt_conn_get_tx_power_level(struct bt_conn *conn, uint8_t type,
 	cp->type = type;
 	cp->handle = sys_cpu_to_le16(conn->handle);
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_READ_TX_POWER_LEVEL, buf, &rsp);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_READ_TX_POWER_LEVEL, net_buf_take_plain(&buf), &rsp);
 	if (err) {
 		return err;
 	}
@@ -3311,7 +3603,8 @@ int bt_conn_le_enhanced_get_tx_power_level(struct bt_conn *conn,
 	cp->handle = sys_cpu_to_le16(conn->handle);
 	cp->phy = tx_power->phy;
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_ENH_READ_TX_POWER_LEVEL, buf, &rsp);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_ENH_READ_TX_POWER_LEVEL, net_buf_take_plain(&buf),
+				   &rsp);
 	if (err) {
 		return err;
 	}
@@ -3349,7 +3642,8 @@ int bt_conn_le_get_remote_tx_power_level(struct bt_conn *conn,
 	cp->handle = sys_cpu_to_le16(conn->handle);
 	cp->phy = phy;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_REMOTE_TX_POWER_LEVEL, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_REMOTE_TX_POWER_LEVEL,
+				    net_buf_take_plain(&buf), NULL);
 }
 
 int bt_conn_le_set_tx_power_report_enable(struct bt_conn *conn,
@@ -3376,7 +3670,8 @@ int bt_conn_le_set_tx_power_report_enable(struct bt_conn *conn,
 	cp->remote_enable = remote_enable ? BT_HCI_LE_TX_POWER_REPORT_ENABLE :
 		BT_HCI_LE_TX_POWER_REPORT_DISABLE;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_TX_POWER_REPORT_ENABLE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_TX_POWER_REPORT_ENABLE,
+				    net_buf_take_plain(&buf), NULL);
 }
 #endif /* CONFIG_BT_TRANSMIT_POWER_CONTROL */
 
@@ -3451,7 +3746,8 @@ int bt_conn_le_set_path_loss_mon_param(struct bt_conn *conn,
 	cp->low_hysteresis = params->low_hysteresis;
 	cp->min_time_spent = sys_cpu_to_le16(params->min_time_spent);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PATH_LOSS_REPORTING_PARAMETERS, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PATH_LOSS_REPORTING_PARAMETERS,
+				    net_buf_take_plain(&buf), NULL);
 }
 
 int bt_conn_le_set_path_loss_mon_enable(struct bt_conn *conn, bool reporting_enable)
@@ -3474,7 +3770,8 @@ int bt_conn_le_set_path_loss_mon_enable(struct bt_conn *conn, bool reporting_ena
 	cp->enable = reporting_enable ? BT_HCI_LE_PATH_LOSS_REPORTING_ENABLE :
 			BT_HCI_LE_PATH_LOSS_REPORTING_DISABLE;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PATH_LOSS_REPORTING_ENABLE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PATH_LOSS_REPORTING_ENABLE,
+				    net_buf_take_plain(&buf), NULL);
 }
 #endif /* CONFIG_BT_PATH_LOSS_MONITORING */
 
@@ -3567,7 +3864,8 @@ int bt_conn_le_subrate_set_defaults(const struct bt_conn_le_subrate_param *param
 	cp->continuation_number = sys_cpu_to_le16(params->continuation_number);
 	cp->supervision_timeout = sys_cpu_to_le16(params->supervision_timeout);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DEFAULT_SUBRATE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DEFAULT_SUBRATE, net_buf_take_plain(&buf),
+				    NULL);
 }
 
 int bt_conn_le_subrate_request(struct bt_conn *conn,
@@ -3598,7 +3896,7 @@ int bt_conn_le_subrate_request(struct bt_conn *conn,
 	cp->continuation_number = sys_cpu_to_le16(params->continuation_number);
 	cp->supervision_timeout = sys_cpu_to_le16(params->supervision_timeout);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SUBRATE_REQUEST, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SUBRATE_REQUEST, net_buf_take_plain(&buf), NULL);
 }
 #endif /* CONFIG_BT_SUBRATING */
 
@@ -3738,7 +4036,8 @@ int bt_conn_le_conn_rate_set_defaults(const struct bt_conn_le_conn_rate_param *p
 	cp->min_ce_len = sys_cpu_to_le16(params->min_ce_len_125us);
 	cp->max_ce_len = sys_cpu_to_le16(params->max_ce_len_125us);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DEFAULT_RATE_PARAMETERS, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DEFAULT_RATE_PARAMETERS,
+				    net_buf_take_plain(&buf), NULL);
 }
 #endif /* CONFIG_BT_CENTRAL */
 
@@ -3774,7 +4073,8 @@ int bt_conn_le_conn_rate_request(struct bt_conn *conn,
 	cp->min_ce_len = sys_cpu_to_le16(params->min_ce_len_125us);
 	cp->max_ce_len = sys_cpu_to_le16(params->max_ce_len_125us);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CONNECTION_RATE_REQUEST, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CONNECTION_RATE_REQUEST, net_buf_take_plain(&buf),
+				    NULL);
 }
 #endif /* CONFIG_BT_SHORTER_CONNECTION_INTERVALS */
 
@@ -3819,7 +4119,8 @@ int bt_conn_le_read_all_remote_features(struct bt_conn *conn, uint8_t pages_requ
 	cp->handle = sys_cpu_to_le16(conn->handle);
 	cp->pages_requested = pages_requested;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_ALL_REMOTE_FEATURES, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_ALL_REMOTE_FEATURES, net_buf_take_plain(&buf),
+				    NULL);
 }
 #endif /* CONFIG_BT_LE_EXTENDED_FEAT_SET */
 
@@ -3891,7 +4192,8 @@ int bt_conn_le_frame_space_update(struct bt_conn *conn,
 	cp->spacing_types = sys_cpu_to_le16(param->spacing_types);
 	cp->phys = param->phys;
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_FRAME_SPACE_UPDATE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_FRAME_SPACE_UPDATE, net_buf_take_plain(&buf),
+				    NULL);
 }
 #endif /* CONFIG_BT_FRAME_SPACE_UPDATE */
 
@@ -4520,7 +4822,7 @@ int bt_conn_le_conn_update(struct bt_conn *conn,
 	conn_update->conn_latency = sys_cpu_to_le16(param->latency);
 	conn_update->supervision_timeout = sys_cpu_to_le16(param->timeout);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CONN_UPDATE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CONN_UPDATE, net_buf_take_plain(&buf), NULL);
 }
 
 #if defined(CONFIG_BT_SMP) || defined(CONFIG_BT_CLASSIC)
@@ -4894,7 +5196,7 @@ int bt_conn_br_enter_sniff_mode(struct bt_conn *conn, uint16_t min_interval, uin
 	cp->attempt = sys_cpu_to_le16(attempt);
 	cp->timeout = sys_cpu_to_le16(timeout);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_SNIFF_MODE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_SNIFF_MODE, net_buf_take_plain(&buf), NULL);
 }
 
 int bt_conn_br_exit_sniff_mode(struct bt_conn *conn)
@@ -4922,7 +5224,7 @@ int bt_conn_br_exit_sniff_mode(struct bt_conn *conn)
 	cp = net_buf_add(buf, sizeof(*cp));
 	cp->handle = sys_cpu_to_le16(conn->handle);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_EXIT_SNIFF_MODE, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_EXIT_SNIFF_MODE, net_buf_take_plain(&buf), NULL);
 }
 
 int bt_conn_br_set_sniff_subrating(struct bt_conn *conn, uint16_t max_latency,
@@ -4957,7 +5259,7 @@ int bt_conn_br_set_sniff_subrating(struct bt_conn *conn, uint16_t max_latency,
 	cp->min_remote_timeout = sys_cpu_to_le16(min_remote_timeout);
 	cp->min_local_timeout = sys_cpu_to_le16(min_local_timeout);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_SNIFF_SUBRATING, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_SNIFF_SUBRATING, net_buf_take_plain(&buf), NULL);
 }
 
 void bt_conn_notify_mode_changed(struct bt_conn *conn, uint8_t mode, uint16_t interval)

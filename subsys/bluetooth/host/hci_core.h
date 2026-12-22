@@ -423,7 +423,10 @@ struct bt_dev {
 	bt_addr_le_t            id_addr[CONFIG_BT_ID_MAX];
 	uint8_t                    id_count;
 
+#if defined(CONFIG_BT_CENTRAL)
+	/* Parameters of the connection that is being created */
 	struct bt_conn_le_create_param create_param;
+#endif /* CONFIG_BT_CENTRAL */
 
 #if !defined(CONFIG_BT_EXT_ADV)
 #if defined(CONFIG_BT_BROADCASTER)
@@ -742,6 +745,12 @@ static inline bool bt_drv_quirk_no_adv_term_on_dir_timeout(void)
 	/* A build-time constant, so the code it guards is left out of builds without the quirk */
 	return DT_ENUM_HAS_VALUE(DT_CHOSEN(zephyr_bt_hci), bt_hci_quirks,
 				 no_adv_term_on_dir_timeout);
+}
+
+static inline bool bt_drv_ext_adv_report_chan_idx(void)
+{
+	/* A build-time constant, so the code it guards is left out of builds without it */
+	return DT_ENUM_HAS_VALUE(DT_CHOSEN(zephyr_bt_hci), bt_hci_ext, adv_report_chan_idx);
 }
 
 void bt_tx_irq_raise(void);
