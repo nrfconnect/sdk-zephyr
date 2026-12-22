@@ -13,6 +13,13 @@ properties:
   pinctrl-names:
     required: true
 
+  wakeup-gpios:
+    type: phandle-array
+    description: |
+      RX pin as a GPIO, used by the low-power shell backend to wake the
+      receiver with an edge while the UART is suspended. The pin must be the
+      same one the pinctrl RX selection uses.
+
   disable-rx:
     type: boolean
     description: |
