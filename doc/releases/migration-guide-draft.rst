@@ -109,6 +109,53 @@ Audio Codec
   When using a :dtcompatible:`fixed-clock` node,
   :kconfig:option:`CONFIG_CLOCK_CONTROL_FIXED_RATE_CLOCK` must be enabled.
 
+Comparator
+==========
+
+* The deprecated ``mcux_lpcmp`` sensor driver, its public header
+  ``zephyr/drivers/sensor/mcux_lpcmp.h``, the ``CONFIG_MCUX_LPCMP_TRIGGER`` option and its sample
+  have been removed. Applications using ``CONFIG_MCUX_LPCMP`` must enable
+  :kconfig:option:`CONFIG_COMPARATOR` and
+  :kconfig:option:`CONFIG_COMPARATOR_NXP_LPCMP` and migrate to the :ref:`comparator_api` instead of
+  the sensor API.
+
+  The :dtcompatible:`nxp,lpcmp` devicetree compatible is unchanged, but existing overlays must be
+  updated for the comparator driver. Legacy sensor properties remain in the binding but are not
+  consumed by the comparator driver:
+
+  * Replace ``hysteresis-level`` with ``hysteresis-mode``, converting integer values ``0`` through
+    ``3`` to strings ``"LEVEL0"`` through ``"LEVEL3"``.
+  * ``power-level = "low"`` becomes ``power-mode = "low_speed"`` and
+    ``power-level = "high"`` becomes ``power-mode = "high_speed"``. The old ``"nano"`` value has
+    no corresponding ``power-mode`` setting.
+  * Replace ``enable-output-pin`` with ``enable-pin-out``. Use ``invert-output`` for output
+    inversion.
+  * The ``function-clock`` property is not used by the comparator driver. Review the SoC clock
+    configuration and the standard ``clocks`` property separately; ``clocks`` is not a direct
+    replacement for the LPCMP internal functional clock-source selection.
+
+  Refer to :zephyr_file:`dts/bindings/comparator/nxp,lpcmp.yaml` for the property definitions. The
+  :zephyr_file:`tests/drivers/comparator/gpio_loopback` test provides an example of the comparator
+  API. (:github:`124232`).
+
+Entropy
+=======
+
+* On the Nordic nRF54L05/10/15, nRF54LM20, nRF54LV10A and nRF7120 SoCs, the
+  :dtcompatible:`nordic,nrf-cracen-ctrdrbg` ``rng`` node is now a child of the new
+  :dtcompatible:`nordic,nrf-cracen` ``cracen`` node, which only exists in the secure address map.
+  The ``rng`` label is unchanged, but references to the node by path (``/rng``) must be updated
+  to use ``&rng``. As the node no longer exists in non-secure builds, non-secure board files no
+  longer need ``/delete-node/ rng;``, which can be removed, and must not reference ``&rng``; they
+  should select a :dtcompatible:`zephyr,psa-crypto-rng` node as ``zephyr,entropy`` instead.
+
+* Initialisation of the nrfx CRACEN library and arbitration of access to the CRACEN hardware have
+  moved from the entropy driver to the new :kconfig:option:`CONFIG_NORDIC_CRACEN` driver. It is
+  enabled by default whenever the ``rng`` node is enabled. To use the CRACEN exclusively from the
+  PSA crypto CRACEN driver, disable ``&rng`` and select ``psa_rng`` as ``zephyr,entropy``, as
+  before. Application code that accesses the CRACEN through nrfx directly while ``rng`` is enabled
+  must wrap each access in :c:func:`nordic_cracen_acquire` and :c:func:`nordic_cracen_release`.
+
 Ethernet
 ========
 
