@@ -19,32 +19,26 @@
 #include <zephyr/sys/util_macro.h>
 #include <zephyr/toolchain.h>
 
+#include <psa/crypto.h>
+
 /** @cond INTERNAL_HIDDEN */
 
 enum bt_keys_type {
 	BT_KEYS_PERIPH_LTK = BIT(0),
 	BT_KEYS_IRK = BIT(1),
 	BT_KEYS_LTK = BIT(2),
-	BT_KEYS_LOCAL_CSRK = BIT(3),
-	BT_KEYS_REMOTE_CSRK = BIT(4),
 	BT_KEYS_LTK_P256 = BIT(5),
 
-	BT_KEYS_ALL = (BT_KEYS_PERIPH_LTK | BT_KEYS_IRK | BT_KEYS_LTK | BT_KEYS_LOCAL_CSRK |
-		       BT_KEYS_REMOTE_CSRK | BT_KEYS_LTK_P256),
+	BT_KEYS_ALL = (BT_KEYS_PERIPH_LTK | BT_KEYS_IRK | BT_KEYS_LTK | BT_KEYS_LTK_P256),
 };
 
 enum {
 	BT_KEYS_ID_PENDING_ADD = BIT(0),
 	BT_KEYS_ID_ADDED = BIT(2),
-	/** Indicates that the keys are in conflict with existing keys.
-	 *
-	 * This is used to indicate that the keys being added conflict with
-	 * existing keys from different identity.
-	 *
-	 * This is runtime state (recomputed when keys are loaded), it is not stored. It must not
-	 * be kept in &bt_keys.flags, which is stored and has no free bits left.
+	/* Loaded from a record with the raw values of the keys, which are in volatile PSA keys
+	 * until the record is rewritten. Not stored.
 	 */
-	BT_KEYS_ID_CONFLICT = BIT(3),
+	BT_KEYS_PSA_MIGRATED = BIT(3),
 };
 
 enum {
@@ -63,7 +57,9 @@ enum {
 };
 
 enum bt_keys_cfg_flags {
-	BT_KEYS_CFG_SIGNING = BIT(0),
+	/* BIT(0): data signing support, which has been removed. Keys stored with
+	 * it set have a different layout, so the bit is not to be reused.
+	 */
 	BT_KEYS_CFG_SC_PAIR_ONLY = BIT(1),
 	BT_KEYS_CFG_OVERWRITE_OLDEST = BIT(2),
 	/* BIT(24) and higher: Invalid. See STORAGE_CFG_FLAGS. */
@@ -72,11 +68,9 @@ enum bt_keys_cfg_flags {
 struct bt_ltk {
 	uint8_t rand[8];
 	uint8_t ediv[2];
-	uint8_t val[16];
 };
 
 struct bt_irk {
-	uint8_t val[16];
 	/* Cache for `bt_keys_find_irk`. Not reliable as "current RPA"! */
 	bt_addr_t rpa;
 };
@@ -85,11 +79,6 @@ static inline bool bt_irk_eq(struct bt_irk const *a, struct bt_irk const *b)
 {
 	return util_memeq(a->val, b->val, sizeof(a->val));
 }
-
-struct bt_csrk {
-	uint8_t val[16];
-	uint32_t cnt;
-};
 
 struct bt_keys {
 	uint8_t id;
@@ -104,12 +93,14 @@ struct bt_keys {
 	uint16_t keys;
 	struct bt_ltk ltk;
 	struct bt_irk irk;
-#if defined(CONFIG_BT_SIGNING)
-	struct bt_csrk local_csrk;
-	struct bt_csrk remote_csrk;
-#endif /* BT_SIGNING */
 #if !defined(CONFIG_BT_SMP_SC_PAIR_ONLY)
 	struct bt_ltk periph_ltk;
+#endif /* CONFIG_BT_SMP_SC_PAIR_ONLY */
+	/* The values of the LTKs and the IRK are only held by these PSA keys */
+	psa_key_id_t ltk_psa_id;
+	psa_key_id_t irk_psa_id;
+#if !defined(CONFIG_BT_SMP_SC_PAIR_ONLY)
+	psa_key_id_t periph_ltk_psa_id;
 #endif /* CONFIG_BT_SMP_SC_PAIR_ONLY */
 #if (defined(CONFIG_BT_KEYS_OVERWRITE_OLDEST))
 	uint32_t aging_counter;
@@ -219,6 +210,53 @@ void bt_keys_add_type(struct bt_keys *keys, enum bt_keys_type type);
  * @param keys Key reference to be cleared.
  */
 void bt_keys_clear(struct bt_keys *keys);
+
+/**
+ * @brief Set the value of the LTK, the IRK or the peripheral LTK of a key
+ *
+ * The value is stored in a new volatile PSA key, which replaces the previous one, also when that
+ * one is persistent. @ref bt_keys_store makes the new key persistent. The type is not added to
+ * the key.
+ *
+ * @param keys Key reference.
+ * @param type @ref BT_KEYS_LTK or @ref BT_KEYS_LTK_P256, which share the LTK, @ref BT_KEYS_IRK
+ *             or @ref BT_KEYS_PERIPH_LTK.
+ * @param val  Value, little-endian.
+ *
+ * @retval 0       Success.
+ * @retval -EINVAL The type has no value.
+ * @retval -ENOMEM No free PSA key.
+ * @retval -EIO    PSA failure.
+ */
+int bt_keys_val_import(struct bt_keys *keys, enum bt_keys_type type, const uint8_t val[16]);
+
+/**
+ * @brief Get the value of the LTK, the IRK or the peripheral LTK of a key
+ *
+ * The value is exported from its PSA key. It must be cleared as soon as it is not needed.
+ *
+ * @param keys Key reference.
+ * @param type Type, as in @ref bt_keys_val_import.
+ * @param val  Where to store the value, little-endian. It is cleared on failure.
+ *
+ * @retval 0       Success.
+ * @retval -EINVAL The type has no value.
+ * @retval -ENOENT The value is not set.
+ * @retval -EIO    PSA failure.
+ */
+int bt_keys_val_export(struct bt_keys *keys, enum bt_keys_type type, uint8_t val[16]);
+
+/**
+ * @brief Check that a Resolvable Private Address is generated with the IRK of a key
+ *
+ * The IRK is used in PSA, its value is not exported.
+ *
+ * @param keys Key reference.
+ * @param rpa  Address.
+ *
+ * @return true if @p rpa is an RPA of the IRK of @p keys, false otherwise.
+ */
+bool bt_keys_irk_matches(struct bt_keys *keys, const bt_addr_t *rpa);
 
 #if defined(CONFIG_BT_SETTINGS)
 

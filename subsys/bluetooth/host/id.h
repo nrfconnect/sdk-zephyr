@@ -17,6 +17,9 @@
 
 #define RPA_TIMEOUT_MS(_rpa_timeout) (_rpa_timeout * MSEC_PER_SEC)
 
+/* An RPA is considered new for this long after its timeout was started. */
+#define BT_ID_RPA_NEW_TIME_MS 500U
+
 static inline bool bt_id_rpa_is_new(void)
 {
 #if defined(CONFIG_BT_PRIVACY)
@@ -25,16 +28,90 @@ static inline bool bt_id_rpa_is_new(void)
 	 */
 	uint32_t remaining_ms = k_ticks_to_ms_floor32(
 		k_work_delayable_remaining_get(&bt_dev.rpa_update));
-	/* RPA is considered new if there is less than half a second since the
-	 * timeout was started.
-	 */
-	return remaining_ms > (RPA_TIMEOUT_MS(bt_dev.rpa_timeout) - 500);
+	return remaining_ms > (RPA_TIMEOUT_MS(bt_dev.rpa_update_timeout) - BT_ID_RPA_NEW_TIME_MS);
 #else
 	return false;
 #endif
 }
 
 int bt_id_init(void);
+
+int bt_gen_irk(uint8_t id);
+
+/**
+ * @brief Read the IRK of a local identity from its PSA key
+ *
+ * @param id  Local identity.
+ * @param irk Where to store the IRK, little-endian. It is cleared on failure.
+ *
+ * @retval 0       Success.
+ * @retval -EINVAL Invalid identity.
+ * @retval -ENOENT The identity has no IRK, which is always the case without privacy.
+ * @retval -EIO    PSA failure.
+ */
+int bt_id_irk_export(uint8_t id, uint8_t irk[16]);
+
+/**
+ * @brief Replace the PSA key of the IRK of a local identity
+ *
+ * Only available with privacy, as the functions below. They own the PSA keys of the local IRKs
+ * and destroy a key once it is neither in use, in the IRK record of the settings, nor in the
+ * record being written.
+ *
+ * @param id  Local identity, which must be valid.
+ * @param irk ID of the new PSA key, which is owned from now on, or PSA_KEY_ID_NULL to unset the
+ *            IRK.
+ */
+void bt_id_irk_set(uint8_t id, psa_key_id_t irk);
+
+/**
+ * @brief Use the PSA keys of the IRKs of the record loaded from the settings
+ *
+ * The keys in use and the keys of the previous record are replaced. A key that cannot be used
+ * is dropped, and destroyed if it is in the Bluetooth host key ID range.
+ *
+ * @param ids IDs of the PSA keys of the record, PSA_KEY_ID_NULL for an identity without IRK.
+ *
+ * @return true if a key was dropped, so the record must be written again, false otherwise.
+ */
+bool bt_id_irk_record_load(const psa_key_id_t ids[CONFIG_BT_ID_MAX]);
+
+/**
+ * @brief Prepare the IRK record to be written to the settings
+ *
+ * The volatile keys in use are replaced with persistent copies. Must be followed by
+ * @ref bt_id_irk_record_done, also on failure. Only one record can be prepared at a time.
+ *
+ * @param ids Where to store the IDs of the PSA keys of the record.
+ *
+ * @retval 0       Success.
+ * @retval -ENOENT A key does not exist.
+ * @retval -ENOMEM No free key ID.
+ * @retval -EIO    PSA failure.
+ */
+int bt_id_irk_record_prepare(psa_key_id_t ids[CONFIG_BT_ID_MAX]);
+
+/**
+ * @brief Prepare the IRK record to be deleted from the settings
+ *
+ * The persistent keys in use are replaced with volatile copies. Must be followed by
+ * @ref bt_id_irk_record_done, also on failure. Only one record can be prepared at a time.
+ *
+ * @retval 0       Success.
+ * @retval -ENOENT A key does not exist.
+ * @retval -EIO    PSA failure.
+ */
+int bt_id_irk_record_detach(void);
+
+/**
+ * @brief Finish the writing or the deletion of the IRK record
+ *
+ * On success, the prepared record replaces the previous one, otherwise it is discarded. The keys
+ * that are no longer referenced are destroyed.
+ *
+ * @param err Result of the settings operation, or of the preparation.
+ */
+void bt_id_irk_record_done(int err);
 
 uint8_t bt_id_read_public_addr(bt_addr_le_t *addr);
 
@@ -72,26 +149,3 @@ void bt_id_pending_keys_update(void);
 void bt_id_pending_keys_update_set(struct bt_keys *keys, uint8_t flag);
 
 void bt_id_adv_limited_stopped(struct bt_le_ext_adv *adv);
-
-/**
- * @brief Check and update the resolving list for a given identity.
- *
- * This function checks if the resolving list contains the keys for the given
- * identity and peer address. If the keys are not present, it adds them to the
- * resolving list. If the keys are present, it checks for conflicts with
- * existing keys in the resolving list. If a conflict is found, it replaces
- * the conflicting key with the new key.
- *
- * If the peer address is NULL, it updates the resolving list for all keys that belong to the given
- * identity.
- *
- * If for any of the keys belonging to the given identity a conflict is found and the advertiser for
- * that key is enabled, the function returns an error.
- *
- * @param id The identity ID to check and update.
- * @param peer The peer address to check against the resolving list.
- *
- * @return 0 on success, or a negative error code on failure.
- * @return -EPERM if a conflict is found and the advertiser for the conflicting key is enabled.
- */
-int bt_id_resolving_list_check_and_update(uint8_t id, const bt_addr_le_t *peer);

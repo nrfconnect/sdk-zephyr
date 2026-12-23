@@ -38,6 +38,7 @@
 #include "hci_core.h"
 #include "id.h"
 #include "keys.h"
+#include "keys_psa.h"
 #include "scan.h"
 #include "settings.h"
 #include "smp.h"
@@ -148,7 +149,7 @@ static int set_random_address(const bt_addr_t *addr)
 
 	net_buf_add_mem(buf, addr, sizeof(*addr));
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_RANDOM_ADDRESS, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_RANDOM_ADDRESS, net_buf_take_plain(&buf), NULL);
 	if (err) {
 		if (err == -EACCES) {
 			/* If we are here we probably tried to set a random
@@ -207,7 +208,7 @@ int bt_id_set_adv_random_addr(struct bt_le_ext_adv *adv,
 	cp->handle = adv->handle;
 	bt_addr_copy(&cp->bdaddr, addr);
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_ADV_SET_RANDOM_ADDR, buf,
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_ADV_SET_RANDOM_ADDR, net_buf_take_plain(&buf),
 				   NULL);
 	if (err) {
 		return err;
@@ -324,6 +325,264 @@ static void le_rpa_invalidate(void)
 
 #if defined(CONFIG_BT_PRIVACY)
 
+/* Guards the PSA keys of the local IRKs: `bt_dev.irk`, `irk_stored` and `irk_pending`.
+ *
+ * It must not be held across settings I/O, which would block pairing in the RX thread.
+ */
+static K_MUTEX_DEFINE(irk_lock);
+
+/* The PSA keys of the IRK record in the settings, and of the record being written or deleted */
+static psa_key_id_t irk_stored[CONFIG_BT_ID_MAX];
+static psa_key_id_t irk_pending[CONFIG_BT_ID_MAX];
+
+static bool irk_referenced(psa_key_id_t key)
+{
+	for (size_t i = 0; i < CONFIG_BT_ID_MAX; i++) {
+		if ((key == bt_dev.irk[i]) || (key == irk_stored[i]) || (key == irk_pending[i])) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/* Destroy the PSA keys of `keys` that are no longer referenced, each once, as a destroyed ID can
+ * be allocated again. Must be called with `irk_lock` held.
+ */
+static void irk_release(const psa_key_id_t *keys, size_t count)
+{
+	for (size_t i = 0; i < count; i++) {
+		bool seen = (keys[i] == PSA_KEY_ID_NULL);
+
+		for (size_t j = 0; (j < i) && !seen; j++) {
+			seen = (keys[j] == keys[i]);
+		}
+
+		if (!seen && !irk_referenced(keys[i])) {
+			bt_keys_psa_del(keys[i]);
+		}
+	}
+}
+
+void bt_id_irk_set(uint8_t id, psa_key_id_t irk)
+{
+	psa_key_id_t old;
+
+	k_mutex_lock(&irk_lock, K_FOREVER);
+	old = bt_dev.irk[id];
+	bt_dev.irk[id] = irk;
+	irk_release(&old, 1);
+	k_mutex_unlock(&irk_lock);
+}
+
+/* Replace the volatile PSA key of the IRK of the identity `id` with a persistent copy */
+static int irk_persist(size_t id)
+{
+	psa_key_id_t old = bt_dev.irk[id];
+	int err;
+
+	if ((old == PSA_KEY_ID_NULL) || bt_keys_psa_is_persistent(old)) {
+		return 0;
+	}
+
+	err = bt_keys_psa_persist(old, &bt_dev.irk[id]);
+	if (err == 0) {
+		irk_release(&old, 1);
+	}
+
+	return err;
+}
+
+/* Replace the persistent PSA key of the IRK of the identity `id` with a volatile copy */
+static int irk_detach(size_t id)
+{
+	uint8_t irk[BT_KEYS_PSA_KEY_SIZE];
+	psa_key_id_t old = bt_dev.irk[id];
+	psa_key_id_t key;
+	int err;
+
+	if (!bt_keys_psa_is_persistent(old)) {
+		return 0;
+	}
+
+	err = bt_keys_psa_get(old, irk);
+	if (err == 0) {
+		err = bt_keys_psa_put(irk, BT_KEYS_PSA_IRK, false, &key);
+	}
+
+	(void)memset(irk, 0, sizeof(irk));
+
+	if (err == 0) {
+		bt_dev.irk[id] = key;
+		irk_release(&old, 1);
+	}
+
+	return err;
+}
+
+/* Check that the PSA key `key` of the IRK of the identity `id` of a loaded record is usable */
+static bool irk_usable(size_t id, psa_key_id_t key)
+{
+	int err;
+
+	if (key == PSA_KEY_ID_NULL) {
+		return true;
+	}
+
+	err = bt_keys_psa_load(key);
+	if (err != 0) {
+		LOG_ERR("Dropping IRK[%zu] of PSA key 0x%08x (err %d)", id, (uint32_t)key, err);
+		return false;
+	}
+
+	return true;
+}
+
+bool bt_id_irk_record_load(const psa_key_id_t ids[CONFIG_BT_ID_MAX])
+{
+	psa_key_id_t released[3 * CONFIG_BT_ID_MAX];
+	size_t count = 0;
+	bool dropped = false;
+
+	k_mutex_lock(&irk_lock, K_FOREVER);
+
+	for (size_t i = 0; i < CONFIG_BT_ID_MAX; i++) {
+		psa_key_id_t key = ids[i];
+
+		if (!irk_usable(i, key)) {
+			/* Other IDs may be keys of other PSA users, which must not be destroyed */
+			if (bt_keys_psa_is_persistent(key)) {
+				released[count++] = key;
+			}
+
+			key = PSA_KEY_ID_NULL;
+			dropped = true;
+		}
+
+		released[count++] = bt_dev.irk[i];
+		released[count++] = irk_stored[i];
+		bt_dev.irk[i] = key;
+		irk_stored[i] = key;
+	}
+
+	irk_release(released, count);
+
+	k_mutex_unlock(&irk_lock);
+
+	return dropped;
+}
+
+int bt_id_irk_record_prepare(psa_key_id_t ids[CONFIG_BT_ID_MAX])
+{
+	int err = 0;
+
+	k_mutex_lock(&irk_lock, K_FOREVER);
+
+	for (size_t i = 0; i < CONFIG_BT_ID_MAX; i++) {
+		if ((err == 0) && (i < bt_dev.id_count)) {
+			err = irk_persist(i);
+		}
+
+		irk_pending[i] = (i < bt_dev.id_count) ? bt_dev.irk[i] : PSA_KEY_ID_NULL;
+	}
+
+	(void)memcpy(ids, irk_pending, sizeof(irk_pending));
+
+	k_mutex_unlock(&irk_lock);
+
+	return err;
+}
+
+int bt_id_irk_record_detach(void)
+{
+	int err = 0;
+
+	k_mutex_lock(&irk_lock, K_FOREVER);
+
+	for (size_t i = 0; (i < CONFIG_BT_ID_MAX) && (err == 0); i++) {
+		err = irk_detach(i);
+	}
+
+	(void)memset(irk_pending, 0, sizeof(irk_pending));
+
+	k_mutex_unlock(&irk_lock);
+
+	return err;
+}
+
+void bt_id_irk_record_done(int err)
+{
+	psa_key_id_t released[CONFIG_BT_ID_MAX];
+
+	k_mutex_lock(&irk_lock, K_FOREVER);
+
+	if (err == 0) {
+		(void)memcpy(released, irk_stored, sizeof(released));
+		(void)memcpy(irk_stored, irk_pending, sizeof(irk_stored));
+	} else {
+		(void)memcpy(released, irk_pending, sizeof(released));
+	}
+
+	(void)memset(irk_pending, 0, sizeof(irk_pending));
+	irk_release(released, ARRAY_SIZE(released));
+
+	k_mutex_unlock(&irk_lock);
+}
+
+static int irk_import(uint8_t id, const uint8_t irk[16])
+{
+	psa_key_id_t key;
+	int err;
+
+	err = bt_keys_psa_put(irk, BT_KEYS_PSA_IRK, false, &key);
+	if (err) {
+		return err;
+	}
+
+	bt_id_irk_set(id, key);
+
+	return 0;
+}
+
+/* Generate a random IRK for the given identity using bt_rand(). */
+static int irk_generate(uint8_t id)
+{
+	uint8_t irk[16];
+	int err;
+
+	err = bt_rand(irk, sizeof(irk));
+	if (!err) {
+		err = irk_import(id, irk);
+	}
+
+	(void)memset(irk, 0, sizeof(irk));
+
+	return err;
+}
+
+static int rpa_create(uint8_t id, bt_addr_t *rpa)
+{
+	int err;
+
+	err = bt_rand(&rpa->val[3], 3);
+	if (err) {
+		return err;
+	}
+
+	BT_ADDR_SET_RPA(rpa);
+
+	k_mutex_lock(&irk_lock, K_FOREVER);
+	err = bt_keys_psa_ah(bt_dev.irk[id], &rpa->val[3], rpa->val);
+	k_mutex_unlock(&irk_lock);
+	if (err) {
+		return err;
+	}
+
+	LOG_DBG("Created RPA %s", bt_addr_str(rpa));
+
+	return 0;
+}
+
 #if defined(CONFIG_BT_RPA_TIMEOUT_DYNAMIC)
 static void le_rpa_timeout_update(void)
 {
@@ -342,7 +601,8 @@ static void le_rpa_timeout_update(void)
 
 		cp = net_buf_add(buf, sizeof(*cp));
 		cp->rpa_timeout = sys_cpu_to_le16(bt_dev.rpa_timeout);
-		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_RPA_TIMEOUT, buf, NULL);
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_RPA_TIMEOUT, net_buf_take_plain(&buf),
+					   NULL);
 		if (err) {
 			LOG_ERR("Failed to send HCI RPA timeout command");
 			goto submit;
@@ -358,11 +618,21 @@ submit:
 
 static void le_rpa_timeout_submit(void)
 {
+	/* Read once: bt_le_set_rpa_timeout() may change it from another thread. */
+	const uint16_t timeout = bt_dev.rpa_timeout;
+	int ret;
+
 #if defined(CONFIG_BT_RPA_TIMEOUT_DYNAMIC)
 	le_rpa_timeout_update();
 #endif
 
-	(void)bt_work_schedule(&bt_dev.rpa_update, K_SECONDS(bt_dev.rpa_timeout));
+	/* 0 means already pending: that timer keeps its recorded timeout */
+	ret = bt_work_schedule(&bt_dev.rpa_update, K_SECONDS(timeout));
+	if (ret < 0) {
+		LOG_ERR("Failed to schedule the RPA update: %d", ret);
+	} else if (ret > 0) {
+		bt_dev.rpa_update_timeout = timeout;
+	}
 }
 
 /* this function sets new RPA only if current one is no longer valid */
@@ -380,7 +650,7 @@ int bt_id_set_private_addr(uint8_t id)
 		return 0;
 	}
 
-	err = bt_rpa_create(bt_dev.irk[id], &rpa);
+	err = rpa_create(id, &rpa);
 	if (!err) {
 		err = set_random_address(&rpa);
 		if (!err) {
@@ -407,7 +677,7 @@ static int adv_rpa_get(struct bt_le_ext_adv *adv, bt_addr_t *rpa)
 	int err;
 
 	if (bt_addr_eq(&bt_dev.rpa[adv->id], BT_ADDR_NONE)) {
-		err = bt_rpa_create(bt_dev.irk[adv->id], &bt_dev.rpa[adv->id]);
+		err = rpa_create(adv->id, &bt_dev.rpa[adv->id]);
 		if (err) {
 			return err;
 		}
@@ -422,7 +692,7 @@ static int adv_rpa_get(struct bt_le_ext_adv *adv, bt_addr_t *rpa)
 {
 	int err;
 
-	err = bt_rpa_create(bt_dev.irk[adv->id], rpa);
+	err = rpa_create(adv->id, rpa);
 	if (err) {
 		return err;
 	}
@@ -445,12 +715,12 @@ int bt_id_set_adv_private_addr(struct bt_le_ext_adv *adv, uint32_t options)
 		bt_addr_le_t addr;
 
 		err = bt_addr_le_create_nrpa(&addr);
-		if (err != 0) {
-			return err;
+		if (err == 0) {
+			err = bt_id_set_adv_random_addr(adv, &addr.a);
 		}
 
-		err = bt_id_set_adv_random_addr(adv, &addr.a);
-		if (err == 0 && !atomic_test_bit(adv->flags, BT_ADV_LIMITED)) {
+		/* Also after a failure: the next rotation retries a paused set */
+		if (!atomic_test_bit(adv->flags, BT_ADV_LIMITED)) {
 			le_rpa_timeout_submit();
 		}
 
@@ -483,12 +753,19 @@ int bt_id_set_adv_private_addr(struct bt_le_ext_adv *adv, uint32_t options)
 			return err;
 		}
 
+		/* A scan limited by timeout keeps BT_DEV_RPA_VALID set, also
+		 * when the RPA timer is not running.
+		 */
+		if (!atomic_test_bit(adv->flags, BT_ADV_LIMITED)) {
+			le_rpa_timeout_submit();
+		}
+
 		err = bt_id_set_adv_random_addr(adv, &bt_dev.random_addr);
 		if (!err) {
 			atomic_set_bit(adv->flags, BT_ADV_RPA_VALID);
 		}
 
-		return 0;
+		return err;
 	}
 
 	err = adv_rpa_get(adv, &rpa);
@@ -583,13 +860,20 @@ static void adv_pause_rpa(struct bt_le_ext_adv *adv, void *data)
 	    !atomic_test_bit(adv->flags, BT_ADV_USE_IDENTITY)) {
 		int err;
 
+		/* Set before the command: a stop while it is pending cancels the resume */
+		atomic_set_bit(adv->flags, BT_ADV_PAUSED_FOR_RPA_UPDATE);
+
 		err = bt_le_adv_set_enable_ext(adv, false, NULL);
 		if (err) {
 			LOG_ERR("Failed to disable advertising (err %d)", err);
 		}
 
-		atomic_set_bit(adv->flags, BT_ADV_RPA_UPDATE);
 		*adv_enabled = true;
+	} else if (atomic_test_bit(adv->flags, BT_ADV_PAUSED_FOR_RPA_UPDATE)) {
+		/* Still paused since an earlier RPA update failed */
+		*adv_enabled = true;
+	} else {
+		/* Not advertising, or with an address that this rotation does not change */
 	}
 }
 
@@ -613,27 +897,35 @@ static bool le_adv_rpa_timeout(void)
 
 static void adv_enable_rpa(struct bt_le_ext_adv *adv, void *data)
 {
-	if (atomic_test_and_clear_bit(adv->flags, BT_ADV_RPA_UPDATE)) {
-		int err;
+	int err;
 
-		err = bt_id_set_adv_private_addr(adv, adv->options);
-		if (err) {
-			LOG_WRN("Failed to update advertiser RPA address (%d)", err);
-
-			if (IS_ENABLED(CONFIG_BT_DECISION_BASED_ADV_FILTERING) &&
-			    IS_ENABLED(CONFIG_BT_BROADCASTER) && bt_le_decision_tag_in_use(adv)) {
-				LOG_ERR("Advertising set with a Resolvable Tag left disabled");
-				bt_le_adv_free_conn(adv);
-				return;
-			}
-		}
-
-		err = bt_le_adv_set_enable_ext(adv, true, NULL);
-		if (err) {
-			LOG_ERR("Failed to enable advertising (err %d)", err);
-			bt_le_adv_free_conn(adv);
-		}
+	if (!atomic_test_bit(adv->flags, BT_ADV_PAUSED_FOR_RPA_UPDATE)) {
+		return;
 	}
+
+	err = bt_id_set_adv_private_addr(adv, adv->options);
+	if (err != 0) {
+		/* Resuming with the old RPA would advertise it with the data
+		 * the rpa_expired callback set for the new one. Stay paused
+		 * and retry at the next RPA rotation.
+		 */
+		LOG_ERR("Failed to update advertiser RPA address (%d)", err);
+		return;
+	}
+
+	/* Cleared if the application stopped the set meanwhile */
+	if (!atomic_test_bit(adv->flags, BT_ADV_PAUSED_FOR_RPA_UPDATE)) {
+		return;
+	}
+
+	/* The flag stays set during the command: a stop while it is pending cancels the retry */
+	err = bt_le_adv_set_enable_ext(adv, true, NULL);
+	if (err != 0) {
+		LOG_ERR("Failed to enable advertising (err %d)", err);
+		return;
+	}
+
+	atomic_clear_bit(adv->flags, BT_ADV_PAUSED_FOR_RPA_UPDATE);
 }
 
 static void le_update_private_addr(void)
@@ -730,7 +1022,7 @@ static void le_force_rpa_timeout(void)
 
 #if defined(CONFIG_BT_PRIVACY)
 /* Generate a random IRK for the given identity using bt_rand(). */
-static int bt_gen_irk(uint8_t id)
+int bt_gen_irk(uint8_t id)
 {
 	return bt_rand(&bt_dev.irk[id], sizeof(bt_dev.irk[id]));
 }
@@ -912,7 +1204,7 @@ static int le_set_privacy_mode(const bt_addr_le_t *addr, uint8_t mode)
 
 	net_buf_add_mem(buf, &cp, sizeof(cp));
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PRIVACY_MODE, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PRIVACY_MODE, net_buf_take_plain(&buf), NULL);
 	if (err) {
 		return err;
 	}
@@ -934,19 +1226,20 @@ static int addr_res_enable(uint8_t enable)
 	net_buf_add_u8(buf, enable);
 
 	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_ADDR_RES_ENABLE,
-				    buf, NULL);
+				    net_buf_take_plain(&buf), NULL);
 }
 
-static int hci_id_add(uint8_t id, const bt_addr_le_t *addr, uint8_t peer_irk[16])
+static int hci_id_add(struct bt_keys *keys)
 {
 	struct bt_hci_cp_le_add_dev_to_rl *cp;
 	struct net_buf *buf;
+	int err;
 
-	if (id >= CONFIG_BT_ID_MAX) {
+	if (keys->id >= CONFIG_BT_ID_MAX) {
 		return -EINVAL;
 	}
 
-	LOG_DBG("addr %s", bt_addr_le_str(addr));
+	LOG_DBG("addr %s", bt_addr_le_str(&keys->addr));
 
 	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
@@ -954,16 +1247,21 @@ static int hci_id_add(uint8_t id, const bt_addr_le_t *addr, uint8_t peer_irk[16]
 	}
 
 	cp = net_buf_add(buf, sizeof(*cp));
-	bt_addr_le_copy(&cp->peer_id_addr, addr);
-	memcpy(cp->peer_irk, peer_irk, 16);
+	bt_addr_le_copy(&cp->peer_id_addr, &keys->addr);
 
-#if defined(CONFIG_BT_PRIVACY)
-	(void)memcpy(cp->local_irk, &bt_dev.irk[id], 16);
-#else
-	(void)memset(cp->local_irk, 0, 16);
-#endif
+	/* A missing IRK is sent as all-zero */
+	err = bt_keys_val_export(keys, BT_KEYS_IRK, cp->peer_irk);
+	if ((err == 0) || (err == -ENOENT)) {
+		err = bt_id_irk_export(keys->id, cp->local_irk);
+	}
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_ADD_DEV_TO_RL, buf, NULL);
+	if ((err != 0) && (err != -ENOENT)) {
+		(void)memset(cp, 0, sizeof(*cp));
+		net_buf_unref(buf);
+		return err;
+	}
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_ADD_DEV_TO_RL, net_buf_take_plain(&buf), NULL);
 }
 
 /* Peer identities whose resolving list removal was deferred */
@@ -1014,33 +1312,9 @@ void bt_id_pending_keys_update(void)
 	}
 }
 
-static bool keys_conflict_check(const struct bt_keys *candidate, const struct bt_keys *resident)
-{
-	bool addr_conflict;
-	bool irk_conflict;
-
-	addr_conflict = bt_addr_le_eq(&candidate->addr, &resident->addr);
-
-	/* All-zero IRK is "no IRK", and does not conflict with other Zero-IRKs. */
-	irk_conflict = (!bt_irk_eq(&candidate->irk, &(struct bt_irk){}) &&
-			bt_irk_eq(&candidate->irk, &resident->irk));
-
-	if (addr_conflict || irk_conflict) {
-		LOG_DBG("Resident : addr %s and IRK %s", bt_addr_le_str(&resident->addr),
-			bt_hex(resident->irk.val, sizeof(resident->irk.val)));
-		LOG_DBG("Candidate: addr %s and IRK %s", bt_addr_le_str(&candidate->addr),
-			bt_hex(candidate->irk.val, sizeof(candidate->irk.val)));
-
-		return true;
-	}
-
-	return false;
-}
-
 struct bt_id_conflict {
 	struct bt_keys *candidate;
 	struct bt_keys *found;
-	bool check_all_irk;
 };
 
 /* The Controller Resolve List is constrained by 7.8.38 "LE Add Device To
@@ -1049,9 +1323,33 @@ struct bt_id_conflict {
  * must refuse bonds that conflict in the resolve list. Notably, this prevents
  * multiple local identities to bond with the same remote identity.
  */
+/* All-zero IRK is "no IRK", and does not conflict with other Zero-IRKs. */
+static bool irk_eq(struct bt_keys *candidate, struct bt_keys *resident)
+{
+	static const uint8_t zero_irk[16];
+	uint8_t candidate_irk[16];
+	uint8_t resident_irk[16];
+	bool eq;
+
+	if ((bt_keys_val_export(candidate, BT_KEYS_IRK, candidate_irk) != 0) ||
+	    (bt_keys_val_export(resident, BT_KEYS_IRK, resident_irk) != 0)) {
+		eq = false;
+	} else {
+		eq = !util_memeq(candidate_irk, zero_irk, sizeof(zero_irk)) &&
+		     util_memeq(candidate_irk, resident_irk, sizeof(resident_irk));
+	}
+
+	(void)memset(candidate_irk, 0, sizeof(candidate_irk));
+	(void)memset(resident_irk, 0, sizeof(resident_irk));
+
+	return eq;
+}
+
 static void find_rl_conflict(struct bt_keys *resident, void *user_data)
 {
 	struct bt_id_conflict *conflict = user_data;
+	bool addr_conflict;
+	bool irk_conflict;
 
 	__ASSERT_NO_MSG(conflict != NULL);
 	__ASSERT_NO_MSG(conflict->candidate != NULL);
@@ -1064,84 +1362,34 @@ static void find_rl_conflict(struct bt_keys *resident, void *user_data)
 	}
 
 	/* Test against committed bonds only. */
-	if (!conflict->check_all_irk && (resident->state & BT_KEYS_ID_ADDED) == 0) {
-		/* If the resident bond is not committed, we cannot have a conflict. */
+	if ((resident->state & BT_KEYS_ID_ADDED) == 0) {
 		return;
 	}
 
-	if (resident->id == conflict->candidate->id) {
-		/* If the IDs are the same, we cannot have a conflict. */
-		return;
-	}
+	addr_conflict = bt_addr_le_eq(&conflict->candidate->addr, &resident->addr);
+	irk_conflict = irk_eq(conflict->candidate, resident);
 
-	if (keys_conflict_check(conflict->candidate, resident)) {
+	if (addr_conflict || irk_conflict) {
+		LOG_DBG("Resident : addr %s and IRK key 0x%08x, id: %d",
+			bt_addr_le_str(&resident->addr), (uint32_t)resident->irk_psa_id,
+			resident->id);
+		LOG_DBG("Candidate: addr %s and IRK key 0x%08x, id: %d",
+			bt_addr_le_str(&conflict->candidate->addr),
+			(uint32_t)conflict->candidate->irk_psa_id, conflict->candidate->id);
+
 		conflict->found = resident;
 	}
 }
 
-struct bt_keys *bt_id_find_conflict(struct bt_keys *candidate, bool check_all_irk)
+struct bt_keys *bt_id_find_conflict(struct bt_keys *candidate)
 {
 	struct bt_id_conflict conflict = {
 		.candidate = candidate,
-		.check_all_irk = check_all_irk,
 	};
 
 	bt_keys_foreach_type(BT_KEYS_IRK, find_rl_conflict, &conflict);
 
 	return conflict.found;
-}
-
-struct bt_id_conflict_multiple {
-	struct bt_keys *candidate;
-	struct bt_keys *found;
-	bool found_multiple;
-};
-
-void find_rl_conflict_multiple(struct bt_keys *resident, void *user_data)
-{
-	struct bt_id_conflict_multiple *conflict = user_data;
-
-	__ASSERT_NO_MSG(conflict != NULL);
-	__ASSERT_NO_MSG(conflict->candidate != NULL);
-	__ASSERT_NO_MSG(resident != NULL);
-
-	if (conflict->found_multiple) {
-		/* If we already found enough conflicts, we can stop searching. */
-		return;
-	}
-
-	if (resident->id == conflict->candidate->id) {
-		/* If the IDs are the same, we cannot have a conflict. */
-		return;
-	}
-
-	if (keys_conflict_check(conflict->candidate, resident)) {
-		if (conflict->found) {
-			conflict->found_multiple = true;
-
-			LOG_WRN("Found multiple conflicts for %s: addr %s and IRK %s",
-				bt_addr_le_str(&conflict->candidate->addr),
-				bt_addr_le_str(&resident->addr),
-				bt_hex(resident->irk.val, sizeof(resident->irk.val)));
-		} else {
-			conflict->found = resident;
-		}
-	}
-}
-
-bool bt_id_find_conflict_multiple(struct bt_keys *candidate, struct bt_keys **first_conflict)
-{
-	struct bt_id_conflict_multiple conflict = {
-		.candidate = candidate,
-	};
-
-	bt_keys_foreach_type(BT_KEYS_IRK, find_rl_conflict_multiple, &conflict);
-
-	if (first_conflict != NULL) {
-		*first_conflict = conflict.found;
-	}
-
-	return conflict.found_multiple;
 }
 
 void bt_id_add(struct bt_keys *keys)
@@ -1238,7 +1486,7 @@ void bt_id_add(struct bt_keys *keys)
 		goto done;
 	}
 
-	err = hci_id_add(keys->id, &keys->addr, keys->irk.val);
+	err = hci_id_add(keys);
 	if (err) {
 		LOG_ERR("Failed to add IRK to controller");
 		goto done;
@@ -1284,7 +1532,7 @@ done:
 static void keys_add_id(struct bt_keys *keys, void *data)
 {
 	if (keys->state & BT_KEYS_ID_ADDED) {
-		hci_id_add(keys->id, &keys->addr, keys->irk.val);
+		(void)hci_id_add(keys);
 	}
 }
 
@@ -1303,7 +1551,7 @@ static int hci_id_del(const bt_addr_le_t *addr)
 	cp = net_buf_add(buf, sizeof(*cp));
 	bt_addr_le_copy(&cp->peer_id_addr, addr);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_REM_DEV_FROM_RL, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_REM_DEV_FROM_RL, net_buf_take_plain(&buf), NULL);
 }
 
 static void pending_id_del_set(const bt_addr_le_t *addr, struct bt_keys *keys)
@@ -1437,122 +1685,6 @@ void bt_id_del(struct bt_keys *keys)
 
 	(void)id_del(&keys->addr, keys);
 }
-
-static int conflict_check_and_replace(uint8_t id, struct bt_keys *keys)
-{
-	/* For the given key check if it has conflicts with other keys in the Resolving List
-	 * (such keys have BT_KEYS_ID_ADDED and BT_KEYS_ID_CONFLICT state set). If it does, we
-	 * need to remove the conflicting key from the Resolving List and add the new key.
-	 *
-	 * If the key is not in the Resolving List, we can add the new key right away.
-	 *
-	 * If advertiser for the conflicting key is enabled, we cannot remove the key from the
-	 * Resolving List, so we return an error.
-	 */
-
-	struct bt_keys *conflict;
-	const struct bt_le_ext_adv *adv;
-
-	if (!(keys->state & BT_KEYS_ID_CONFLICT)) {
-		LOG_DBG("Key has no conflicts for id %u addr %s", id, bt_addr_le_str(&keys->addr));
-		return 0;
-	}
-
-	if (keys->state & BT_KEYS_ID_ADDED) {
-		LOG_DBG("Key is already added to resolving list for id %u addr %s", id,
-			bt_addr_le_str(&keys->addr));
-		return 0;
-	}
-
-	/* bt_id_find_conflict returns only keys added to the Resolving List (state is
-	 * BT_KEYS_ID_ADDED). If the key has conflict, but no keys were added (for example, if the
-	 * last added key was removed after bt_unpair()), then this function will return NULL. Then,
-	 * we don't need to remove a conflicting key from the Resolving List. Otherwise, we need to
-	 * remove the conflicting key from the Resolving List before adding the new key.
-	 */
-	conflict = bt_id_find_conflict(keys, false);
-	if (conflict != NULL) {
-		__ASSERT_NO_MSG((conflict->state & BT_KEYS_ID_CONFLICT) != 0);
-
-		LOG_DBG("Found conflicting key with id %u addr %s", conflict->id,
-			bt_addr_le_str(&conflict->addr));
-
-		adv = bt_adv_lookup_by_id(conflict->id);
-		if (adv && atomic_test_bit(adv->flags, BT_ADV_ENABLED)) {
-			LOG_WRN("Cannot remove the conflicting key from the Resolving List while"
-				" advertising");
-			return -EPERM;
-		}
-
-		/* A removal that was deferred earlier does not need to be cancelled here: the key
-		 * no longer has BT_KEYS_ID_ADDED set then (so it is not found above) and the
-		 * queued removal is carried out by bt_id_add() below.
-		 */
-		bt_id_del(conflict);
-	}
-
-	bt_id_add(keys);
-
-	return 0;
-}
-
-struct bt_id_resolve {
-	uint8_t id;
-	int err;
-};
-
-static void check_and_add_keys_for_id(struct bt_keys *keys, void *data)
-{
-	struct bt_id_resolve *resolve = data;
-
-	if (resolve->err) {
-		/* Skipping other keys because we got error. */
-		return;
-	}
-
-	if (resolve->id != keys->id) {
-		/* We are only interested in keys for the given id */
-		return;
-	}
-
-	resolve->err = conflict_check_and_replace(resolve->id, keys);
-}
-
-int bt_id_resolving_list_check_and_update(uint8_t id, const bt_addr_le_t *peer)
-{
-	int err;
-
-	if (peer == NULL) {
-		struct bt_id_resolve resolve = {
-			.id = id,
-		};
-
-		LOG_DBG("Updating resolving list for id %u without peer address", id);
-
-		bt_keys_foreach_type(BT_KEYS_IRK, check_and_add_keys_for_id, &resolve);
-		err = resolve.err;
-	} else {
-		struct bt_keys *keys;
-
-		LOG_DBG("Updating resolving list for id %u addr %s", id, bt_addr_le_str(peer));
-
-		keys = bt_keys_get_addr(id, peer);
-		if (!keys) {
-			LOG_DBG("No keys found for id %u addr %s", id, bt_addr_le_str(peer));
-			return -ENOENT;
-		}
-
-		err = conflict_check_and_replace(id, keys);
-	}
-
-	if (err) {
-		LOG_ERR("Failed to update resolving list for id %u addr %s (err %d)", id,
-			peer ? bt_addr_le_str(peer) : "NULL", err);
-		return err;
-	}
-
-	return err;
-}
 #endif /* defined(CONFIG_BT_SMP) */
 
 void bt_id_get(bt_addr_le_t *addrs, size_t *count)
@@ -1606,21 +1738,20 @@ static int id_create(uint8_t id, bt_addr_le_t *addr, uint8_t *irk)
 
 #if defined(CONFIG_BT_PRIVACY)
 	{
-		uint8_t zero_irk[16] = { 0 };
+		static const uint8_t zero_irk[16];
+		int err;
 
-		if (irk && memcmp(irk, zero_irk, 16)) {
-			memcpy(&bt_dev.irk[id], irk, 16);
+		if (irk && !util_memeq(irk, zero_irk, sizeof(zero_irk))) {
+			err = irk_import(id, irk);
 		} else {
-			int err;
-
-			err = bt_gen_irk(id);
-			if (err) {
-				return err;
+			err = irk_generate(id);
+			if (!err && irk) {
+				err = bt_id_irk_export(id, irk);
 			}
+		}
 
-			if (irk) {
-				memcpy(irk, &bt_dev.irk[id], 16);
-			}
+		if (err) {
+			return err;
 		}
 
 #if defined(CONFIG_BT_RPA_SHARING)
@@ -1807,7 +1938,7 @@ int bt_id_delete(uint8_t id)
 	id_disconnect_conns(id);
 
 #if defined(CONFIG_BT_PRIVACY)
-	(void)memset(bt_dev.irk[id], 0, 16);
+	bt_id_irk_set(id, PSA_KEY_ID_NULL);
 #endif
 	bt_addr_le_copy(&bt_dev.id_addr[id], BT_ADDR_LE_ANY);
 
@@ -1836,9 +1967,7 @@ static void adv_is_enabled_cb(struct bt_le_ext_adv *adv, void *data)
 
 int bt_id_reset_irk(uint8_t id, uint8_t *irk)
 {
-	uint8_t new_irk[sizeof(bt_dev.irk[id])];
-	uint8_t zero_irk[sizeof(new_irk)] = { 0 };
-	bool generate_irk = true;
+	static const uint8_t zero_irk[16];
 	int err;
 
 	if (id >= bt_dev.id_count) {
@@ -1881,22 +2010,17 @@ int bt_id_reset_irk(uint8_t id, uint8_t *irk)
 		return -ENOTEMPTY;
 	}
 
-	if (irk != NULL) {
-		generate_irk = util_memeq(irk, zero_irk, sizeof(new_irk));
-	}
-
-	if (!generate_irk) {
-		(void)memcpy(new_irk, irk, sizeof(new_irk));
+	if ((irk != NULL) && !util_memeq(irk, zero_irk, sizeof(zero_irk))) {
+		err = irk_import(id, irk);
 	} else {
-		err = bt_rand(new_irk, sizeof(new_irk));
-		if (err != 0) {
-			return err == -ENOTSUP ? -ENOTSUP : -EIO;
+		err = irk_generate(id);
+		if ((err == 0) && (irk != NULL)) {
+			err = bt_id_irk_export(id, irk);
 		}
 	}
 
-	(void)memcpy(bt_dev.irk[id], new_irk, sizeof(new_irk));
-	if (irk != NULL) {
-		(void)memcpy(irk, new_irk, sizeof(new_irk));
+	if (err != 0) {
+		return err == -ENOTSUP ? -ENOTSUP : -EIO;
 	}
 
 	atomic_clear_bit(bt_dev.flags, BT_DEV_RPA_VALID);
@@ -2001,6 +2125,7 @@ int bt_setup_public_id_addr(void)
 {
 	bt_addr_le_t addr;
 	uint8_t *irk = NULL;
+	int err;
 
 	bt_dev.id_count = bt_id_read_public_addr(&addr);
 
@@ -2031,7 +2156,14 @@ int bt_setup_public_id_addr(void)
 		}
 	}
 
-	return id_create(BT_ID_DEFAULT, &addr, irk);
+	err = id_create(BT_ID_DEFAULT, &addr, irk);
+
+#if defined(CONFIG_BT_PRIVACY)
+	(void)memset(ir_irk, 0, sizeof(ir_irk));
+	(void)memset(ir, 0, sizeof(ir));
+#endif /* defined(CONFIG_BT_PRIVACY) */
+
+	return err;
 }
 
 static uint8_t vs_read_static_addr(struct bt_hci_vs_static_addr addrs[], uint8_t size)
@@ -2130,6 +2262,8 @@ int bt_setup_random_id_addr(void)
 			bt_addr_le_copy_addr(&addr, &addrs[i].bdaddr, BT_ADDR_LE_RANDOM);
 
 			err = id_create(i, &addr, irk);
+			(void)memset(ir_irk, 0, sizeof(ir_irk));
+			(void)memset(addrs[i].ir, 0, sizeof(addrs[i].ir));
 			if (err) {
 				return err;
 			}
@@ -2140,7 +2274,7 @@ int bt_setup_random_id_addr(void)
 		}
 	}
 
-	if (IS_ENABLED(CONFIG_BT_PRIVACY) && IS_ENABLED(CONFIG_BT_SETTINGS)) {
+	if (IS_ENABLED(CONFIG_BT_SETTINGS)) {
 		atomic_set_bit(bt_dev.flags, BT_DEV_STORE_ID);
 	}
 
@@ -2290,6 +2424,25 @@ static bool is_legacy_adv_using_id_addr(void)
 			   && atomic_test_bit(adv->flags, BT_ADV_USE_IDENTITY);
 }
 
+/* A legacy advertiser that advertises with the public identity address does
+ * not set a random address, so a scanner sharing its address must use the
+ * public address too.
+ */
+static bool is_legacy_adv_using_public_addr(void)
+{
+	struct bt_le_ext_adv *adv;
+
+	if (!IS_ENABLED(CONFIG_BT_BROADCASTER) ||
+	    (IS_ENABLED(CONFIG_BT_EXT_ADV) && BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features))) {
+		return false;
+	}
+
+	adv = bt_le_adv_lookup_legacy();
+
+	return adv != NULL && atomic_test_bit(adv->flags, BT_ADV_ENABLED) &&
+	       adv->adv_addr.type == BT_ADDR_LE_PUBLIC;
+}
+
 int bt_id_set_scan_own_addr(bool active_scan, uint8_t *own_addr_type)
 {
 	int err;
@@ -2341,6 +2494,8 @@ int bt_id_set_scan_own_addr(bool active_scan, uint8_t *own_addr_type)
 				} else {
 					*own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
 				}
+			} else if (is_legacy_adv_using_public_addr()) {
+				*own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
 			} else if (is_legacy_adv_enabled()) {
 				*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
 			} else {
@@ -2560,6 +2715,14 @@ int bt_br_oob_get_local(struct bt_br_oob *oob)
 		return -EINVAL;
 	}
 
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
+		return -EAGAIN;
+	}
+
+	if (!BT_FEAT_BREDR(bt_dev.features)) {
+		return -ENOTSUP;
+	}
+
 	bt_addr_copy(&oob->addr, &bt_dev.id_addr[0].a);
 
 	return 0;
@@ -2766,6 +2929,31 @@ int bt_le_oob_get_sc_data(struct bt_conn *conn,
 }
 #endif /* !defined(CONFIG_BT_SMP_OOB_LEGACY_PAIR_ONLY) */
 #endif /* defined(CONFIG_BT_SMP) */
+
+int bt_id_irk_export(uint8_t id, uint8_t irk[16])
+{
+	if (id >= CONFIG_BT_ID_MAX) {
+		(void)memset(irk, 0, 16);
+		return -EINVAL;
+	}
+
+#if defined(CONFIG_BT_PRIVACY)
+	int err = -ENOENT;
+
+	k_mutex_lock(&irk_lock, K_FOREVER);
+	if (bt_dev.irk[id] != PSA_KEY_ID_NULL) {
+		err = bt_keys_psa_get(bt_dev.irk[id], irk);
+	}
+	k_mutex_unlock(&irk_lock);
+
+	if (err != -ENOENT) {
+		return err;
+	}
+#endif /* defined(CONFIG_BT_PRIVACY) */
+
+	(void)memset(irk, 0, 16);
+	return -ENOENT;
+}
 
 int bt_id_init(void)
 {
