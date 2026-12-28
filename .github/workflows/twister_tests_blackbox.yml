@@ -50,7 +50,7 @@ jobs:
         cache-dependency-path: scripts/requirements-actions.txt
 
     - name: Setup Zephyr project
-      uses: zephyrproject-rtos/action-zephyr-setup@be8136a8bba01580485d98b7ad2d32477c36a49a # v1.0.15
+      uses: zephyrproject-rtos/action-zephyr-setup@0730177bc65c3964b56af3574230381f6a783a40 # v1.0.17
       with:
         app-path: zephyr
         toolchains: 'arm-zephyr-eabi:riscv64-zephyr-elf:x86_64-zephyr-elf'
