@@ -22,6 +22,9 @@
 #include <zephyr/sys/util_macro.h>
 
 #include "decision_internal.h"
+#if defined(CONFIG_BT_PRIVACY)
+#include <psa/crypto.h>
+#endif
 
 /* LL connection parameters */
 #define LE_CONN_LATENCY		0x0000
@@ -125,8 +128,10 @@ enum {
 	 * of the RPA timeout.
 	 */
 	BT_ADV_RPA_VALID,
-	/* The private random address of the advertiser is being updated. */
-	BT_ADV_RPA_UPDATE,
+	/* Paused for an RPA update. The RPA rotation enables the advertising set again, unless the
+	 * set is stopped first.
+	 */
+	BT_ADV_PAUSED_FOR_RPA_UPDATE,
 	/* The advertiser set is limited by a timeout, or number of advertising
 	 * events, or both.
 	 */
@@ -502,8 +507,8 @@ struct bt_dev {
 	const struct device *hci;
 
 #if defined(CONFIG_BT_PRIVACY)
-	/* Local Identity Resolving Key */
-	uint8_t			irk[CONFIG_BT_ID_MAX][BT_IRK_SIZE];
+	/* PSA keys of the local Identity Resolving Keys, PSA_KEY_ID_NULL if unset */
+	psa_key_id_t		irk[CONFIG_BT_ID_MAX];
 
 #if defined(CONFIG_BT_RPA_SHARING)
 	/* Only 1 RPA per identity */
@@ -515,6 +520,11 @@ struct bt_dev {
 
 	/* The RPA timeout value. */
 	uint16_t rpa_timeout;
+
+	/* The RPA timeout rpa_update was last scheduled with. A changed
+	 * rpa_timeout only applies from the next scheduling on.
+	 */
+	uint16_t rpa_update_timeout;
 #endif
 
 	/* Local Name */
@@ -628,28 +638,7 @@ struct bt_keys;
 void bt_id_add(struct bt_keys *keys);
 void bt_id_del(struct bt_keys *keys);
 
-/** @brief Find a conflict in the resolving list for a candidate IRK.
- *
- * @param candidate The candidate keys to check for conflicts.
- * @param all If true, check all IRKs, otherwise check only added keys.
- *
- * @return The conflicting key if there is one, or NULL if no conflict was found.
- */
-struct bt_keys *bt_id_find_conflict(struct bt_keys *candidate, bool all);
-
-/** * @brief Find multiple conflicts in the resolving list for a candidate IRK.
- *
- * This function iterates over all keys (added and not added to the Resolving List). If there are
- * multiple conflicts, this function will return true. Otherwise, it will return false.
- *
- * If @c firt_conflict is not NULL, it will be set to the first found conflict.
- *
- * @param candidate The candidate key to check for conflicts.
- * @param first_conflict Pointer to store the first found conflict, if any. Can be NULL.
- *
- * @return True if there are multiple conflicts, otherwise it returns false.
- */
-bool bt_id_find_conflict_multiple(struct bt_keys *candidate, struct bt_keys **first_conflict);
+struct bt_keys *bt_id_find_conflict(struct bt_keys *candidate);
 
 int bt_setup_random_id_addr(void);
 int bt_setup_public_id_addr(void);
